@@ -587,7 +587,7 @@ async def client_registration_token(request: Request) -> JSONResponse:
     token = request.path_params["token"]
     log.info(f"Per-token client registration for tunnel: {token[:8]}...")
     redirect_uris = body.get("redirect_uris", [])
-    client_id = f"bwz.{token}"
+    client_id = f"air.{token}"
     return JSONResponse({
         "client_id": client_id,
         "client_id_issued_at": int(time.time()),
