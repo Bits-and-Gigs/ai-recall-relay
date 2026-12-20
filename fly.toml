@@ -1,7 +1,7 @@
-# BrainWiz Relay — Fly.io configuration
-# Domain: relay.brainwiz.app
+# AI Recall Relay — Fly.io configuration
+# Domain: relay.airecall.app
 
-app = 'brainwiz-relay'
+app = 'ai-recall-relay'
 primary_region = 'iad'
 
 [build]
@@ -27,5 +27,5 @@ primary_region = 'iad'
   cpus = 1
 
 [[mounts]]
-  source = 'brainwiz_relay_data'
+  source = 'airecall_relay_data'
   destination = '/data'

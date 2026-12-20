@@ -1,10 +1,10 @@
-# BrainWiz Relay
+# AI Recall Relay
 
 A lightweight WebSocket tunnel relay that lets AI clients reach MCP servers running on users' local machines. It includes an OAuth 2.1 (PKCE) flow so clients like Claude Desktop can connect through a browser approval page rather than requiring manual config file editing.
 
 ## Privacy
 
-All BrainWiz data (memories, the database, the embedding model) is stored locally on your computer or self-hosted server and is never persisted by the relay.
+All AI Recall data (memories, the database, the embedding model) is stored locally on your computer or self-hosted server and is never persisted by the relay.
 
 **Desktop/relay mode:** MCP requests from AI clients travel to the relay over HTTPS and are forwarded to your local app over an encrypted WebSocket tunnel (WSS). The relay terminates TLS, so request content is visible to it in transit — it is not end-to-end encrypted. However, the relay never logs or stores memory content. Only aggregate request counts and payload sizes are tracked per license key for abuse detection.
 
@@ -14,7 +14,7 @@ In both modes, the relay holds only an in-memory map of active connections that 
 
 Your email address is stored by our payment processor (not this server) in association with your license key. It may be used to contact you if abuse is detected.
 
-> **Note:** This privacy policy applies only to the official relay at `https://relay.brainwiz.app`. Custom or self-hosted relays may behave differently. If you are using a custom relay URL, make sure you trust the operator of that server.
+> **Note:** This privacy policy applies only to the official relay at `https://relay.airecall.app`. Custom or self-hosted relays may behave differently. If you are using a custom relay URL, make sure you trust the operator of that server.
 
 ## Routes
 

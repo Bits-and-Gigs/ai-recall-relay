@@ -1,4 +1,4 @@
-# BrainWiz MCP Relay — Client Compatibility
+# AI Recall MCP Relay — Client Compatibility
 
 ## Confirmed Working
 

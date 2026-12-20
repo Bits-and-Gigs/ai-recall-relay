@@ -1,5 +1,5 @@
 """
-BrainWiz Relay Server
+AI Recall Relay Server
 
 A lightweight WebSocket-based tunnel relay. AI clients connect via HTTPS;
 the relay forwards traffic to user apps over persistent WebSocket tunnels.
@@ -193,7 +193,7 @@ def _unauthorized(request: Request, token: str = "") -> JSONResponse:
         status_code=401,
         headers={
             "WWW-Authenticate": (
-                f'Bearer realm="BrainWiz",'
+                f'Bearer realm="AI Recall",'
                 f' resource_metadata="{metadata_url}"'
             )
         },
@@ -489,7 +489,7 @@ _APPROVE_PAGE = """\
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connect to BrainWiz</title>
+<title>Connect to AI Recall</title>
 <style>
   body {{ font-family: system-ui, sans-serif; background: #0f0f0f; color: #e5e5e5;
           display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
@@ -508,8 +508,8 @@ _APPROVE_PAGE = """\
 </head>
 <body>
 <div class="card">
-  <h1>Connect to BrainWiz</h1>
-  <p>Claude Desktop wants to access your personal BrainWiz memory.<br>
+  <h1>Connect to AI Recall</h1>
+  <p>Claude Desktop wants to access your personal AI Recall memory.<br>
      Approving lets it capture, search, and browse your stored thoughts.</p>
   <div class="token">{token_display}</div>
   <form method="POST" action="{form_action}">
@@ -529,7 +529,7 @@ _ERROR_PAGE = """\
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>BrainWiz — Error</title>
+<title>AI Recall — Error</title>
 <style>
   body {{ font-family: system-ui, sans-serif; background: #0f0f0f; color: #e5e5e5;
           display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
@@ -617,8 +617,8 @@ async def authorize_get(request: Request) -> HTMLResponse:
             _ERROR_PAGE.format(
                 title="Missing Token",
                 message=(
-                    "Could not identify your BrainWiz instance. "
-                    "Make sure you copied the full URL from the BrainWiz app."
+                    "Could not identify your AI Recall instance. "
+                    "Make sure you copied the full URL from the AI Recall app."
                 ),
             ),
             status_code=400,
@@ -628,8 +628,8 @@ async def authorize_get(request: Request) -> HTMLResponse:
         return HTMLResponse(
             _ERROR_PAGE.format(
                 title="Unknown Instance",
-                message="This BrainWiz token is not registered with the relay. "
-                        "Start the BrainWiz app and try again.",
+                message="This AI Recall token is not registered with the relay. "
+                        "Start the AI Recall app and try again.",
             ),
             status_code=404,
         )
@@ -638,8 +638,8 @@ async def authorize_get(request: Request) -> HTMLResponse:
     if not tunnel.ws:
         return HTMLResponse(
             _ERROR_PAGE.format(
-                title="BrainWiz is Offline",
-                message="Your BrainWiz app is not currently connected to the relay. "
+                title="AI Recall is Offline",
+                message="Your AI Recall app is not currently connected to the relay. "
                         "Make sure the app is running, then try again.",
             ),
             status_code=503,
@@ -671,7 +671,7 @@ async def authorize_post(request: Request) -> RedirectResponse:
         return HTMLResponse(
             _ERROR_PAGE.format(
                 title="Invalid Token",
-                message="The BrainWiz token is no longer valid. Please try again.",
+                message="The AI Recall token is no longer valid. Please try again.",
             ),
             status_code=400,
         )
@@ -795,8 +795,8 @@ async def authorize_token_get(request: Request) -> HTMLResponse:
         return HTMLResponse(
             _ERROR_PAGE.format(
                 title="Unknown Instance",
-                message="This BrainWiz token is not registered with the relay. "
-                        "Start the BrainWiz app and try again.",
+                message="This AI Recall token is not registered with the relay. "
+                        "Start the AI Recall app and try again.",
             ),
             status_code=404,
         )
@@ -805,8 +805,8 @@ async def authorize_token_get(request: Request) -> HTMLResponse:
     if not tunnel.ws:
         return HTMLResponse(
             _ERROR_PAGE.format(
-                title="BrainWiz is Offline",
-                message="Your BrainWiz app is not currently connected to the relay. "
+                title="AI Recall is Offline",
+                message="Your AI Recall app is not currently connected to the relay. "
                         "Make sure the app is running, then try again.",
             ),
             status_code=503,
@@ -838,7 +838,7 @@ async def authorize_token_post(request: Request) -> RedirectResponse:
         return HTMLResponse(
             _ERROR_PAGE.format(
                 title="Invalid Token",
-                message="The BrainWiz token is no longer valid. Please try again.",
+                message="The AI Recall token is no longer valid. Please try again.",
             ),
             status_code=400,
         )
@@ -1054,14 +1054,14 @@ routes = [
 app = Starlette(routes=routes)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://admin.brainwiz.app"],
+    allow_origins=["https://admin.airecall.app"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="BrainWiz Relay Server")
+    parser = argparse.ArgumentParser(description="AI Recall Relay Server")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
