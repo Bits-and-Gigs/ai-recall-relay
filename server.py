@@ -878,10 +878,10 @@ async def proxy_request(request: Request) -> Response | JSONResponse:
 
     tunnel = tunnels.get(token)
     if not tunnel:
-        return JSONResponse({"error": "Unknown brain. Check your relay URL."}, status_code=404)
+        return JSONResponse({"error": "Unknown AI Recall instance. Check your relay URL."}, status_code=404)
     if not tunnel.ws:
         return JSONResponse(
-            {"error": "This brain is currently offline. The user's computer may be asleep or the app is closed."},
+            {"error": "This AI Recall app is currently offline. The user's computer may be asleep or the app is closed."},
             status_code=503,
         )
 
@@ -911,9 +911,9 @@ async def proxy_request(request: Request) -> Response | JSONResponse:
         await tunnel.ws.send_text(json.dumps(envelope))
         response_msg = await asyncio.wait_for(future, timeout=30.0)
     except asyncio.TimeoutError:
-        return JSONResponse({"error": "Brain did not respond in time."}, status_code=504)
+        return JSONResponse({"error": "The AI Recall app did not respond in time."}, status_code=504)
     except ConnectionError:
-        return JSONResponse({"error": "Brain went offline during request."}, status_code=503)
+        return JSONResponse({"error": "The AI Recall app went offline during the request."}, status_code=503)
     finally:
         tunnel.pending.pop(req_id, None)
 
@@ -944,9 +944,9 @@ async def proxy_sse(request: Request):
 
     tunnel = tunnels.get(token)
     if not tunnel:
-        return JSONResponse({"error": "Unknown brain."}, status_code=404)
+        return JSONResponse({"error": "Unknown AI Recall instance."}, status_code=404)
     if not tunnel.ws:
-        return JSONResponse({"error": "Brain is offline."}, status_code=503)
+        return JSONResponse({"error": "The AI Recall app is offline."}, status_code=503)
 
     sub_path = request.url.path
     prefix = f"/{token}"
@@ -970,7 +970,7 @@ async def proxy_sse(request: Request):
         await tunnel.ws.send_text(json.dumps(envelope))
     except Exception:
         tunnel.pending.pop(req_id, None)
-        return JSONResponse({"error": "Failed to reach brain."}, status_code=503)
+        return JSONResponse({"error": "Failed to reach the AI Recall app."}, status_code=503)
 
     async def event_stream():
         try:
