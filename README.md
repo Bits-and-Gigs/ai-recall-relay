@@ -12,6 +12,8 @@ All AI Recall data (memories, the database, the embedding model) is stored local
 
 In both modes, the relay holds only an in-memory map of active connections that is cleared on every restart.
 
+**Logs:** the relay's logs never contain license keys or client IP addresses. Where a log line needs to name a connection, it uses a short one-way ID (`k-` plus 10 hex characters, a keyed hash of the license key) that can't be turned back into the key. Request URLs are logged without their query strings.
+
 Your email address is stored by our payment processor (not this server) in association with your license key. It may be used to contact you if abuse is detected.
 
 > **Note:** This privacy policy applies only to the official relay at `https://relay.airecall.app`. Custom or self-hosted relays may behave differently. If you are using a custom relay URL, make sure you trust the operator of that server.

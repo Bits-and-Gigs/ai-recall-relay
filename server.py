@@ -32,6 +32,7 @@ Deploy on Fly.io or any platform that terminates TLS upstream.
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -52,6 +53,64 @@ import uvicorn
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("relay")
+
+# ---------------------------------------------------------------------------
+# Log privacy: license keys never appear in logs, not even partly.
+# ---------------------------------------------------------------------------
+# Logs name a key by a short keyed hash instead. The same key always gives the same
+# ID, so log lines can still be matched up, but the ID reveals nothing about the key.
+# To find a customer's ID during support, run ai-recall-ops/log_id.py with ops.env.
+_LOG_ID_SECRET = (os.getenv("LOG_ID_SECRET") or os.getenv("ADMIN_SECRET") or "").encode()
+
+
+def key_id(key: str | None) -> str:
+    if not key:
+        return "none"
+    return "k-" + hmac.new(_LOG_ID_SECRET, key.encode(), hashlib.sha256).hexdigest()[:10]
+
+
+# Every fixed path segment the relay serves. Any other segment is a key (or junk from a
+# scanner), so it's logged as an ID rather than as text.
+_ROUTE_WORDS = {
+    "", ".well-known", "oauth-authorization-server", "oauth-protected-resource",
+    "authorize", "token", "register", "client", "tunnel", "license", "activate",
+    "heartbeat", "admin", "tokens", "stats", "health", "mcp", "messages", "favicon.ico",
+}
+
+
+def _looks_like_key(segment: str) -> bool:
+    return segment not in _ROUTE_WORDS
+
+
+def redact_path(path: str) -> str:
+    """Drop the query string (OAuth parameters) and replace any path segment that is a
+    license key with its ID: /{key}/mcp and /tunnel/{key} both carry one."""
+    path = path.split("?", 1)[0]
+    parts = path.split("/")
+    return "/".join(key_id(p) if p and _looks_like_key(p) else p for p in parts)
+
+
+class _AccessLogRedactor(logging.Filter):
+    """uvicorn's access log prints the client IP and the request path, and relay paths
+    contain the license key. Redact the path and drop the IP address."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn.error also carries the WebSocket handshake lines ("WebSocket /tunnel/{key}");
+        # leave its other messages alone.
+        if record.name == "uvicorn.error" and "WebSocket" not in str(record.msg):
+            return True
+        if isinstance(record.args, tuple) and record.args:
+            args = list(record.args)
+            args[0] = "-"  # client address
+            record.args = tuple(
+                redact_path(a) if isinstance(a, str) and a.startswith("/") else a for a in args
+            )
+        return True
+
+
+_redactor = _AccessLogRedactor()
+logging.getLogger("uvicorn.access").addFilter(_redactor)
+logging.getLogger("uvicorn.error").addFilter(_redactor)
 
 AUTH_CODE_TTL = 300       # 5 minutes
 
@@ -221,10 +280,10 @@ async def register(request: Request) -> JSONResponse:
             return JSONResponse({"error": "Invalid or missing license key"}, status_code=403)
         if token not in tunnels:
             tunnels[token] = Tunnel(token=token)
-            log.info(f"New tunnel registered (private): {token[:8]}...")
+            log.info(f"New tunnel registered (private): {key_id(token)}")
         else:
             tunnels[token].last_seen = time.time()
-            log.info(f"Re-registered tunnel (private): {token[:8]}...")
+            log.info(f"Re-registered tunnel (private): {key_id(token)}")
         base = _relay_base(request)
         return JSONResponse({"token": token, "mcp_url": f"{base}/{token}/mcp"})
 
@@ -234,14 +293,14 @@ async def register(request: Request) -> JSONResponse:
         # Tokens have 192 bits of entropy — guessing one is not feasible.
         if token not in tunnels:
             tunnels[token] = Tunnel(token=token)
-            log.info(f"Reclaimed token after restart: {token[:8]}...")
+            log.info(f"Reclaimed token after restart: {key_id(token)}")
         else:
             tunnels[token].last_seen = time.time()
-            log.info(f"Re-registered tunnel: {token[:8]}...")
+            log.info(f"Re-registered tunnel: {key_id(token)}")
     else:
         token = secrets.token_urlsafe(24)
         tunnels[token] = Tunnel(token=token)
-        log.info(f"New tunnel registered: {token[:8]}...")
+        log.info(f"New tunnel registered: {key_id(token)}")
 
     base = _relay_base(request)
     return JSONResponse({
@@ -270,9 +329,9 @@ async def license_activate(request: Request) -> JSONResponse:
     _docker_activations[license_key] = instance_id
 
     if previous and previous != instance_id:
-        log.info(f"Docker license re-registered (kicked {previous[:8]}...): key={license_key[:8]}... instance={instance_id[:8]}...")
+        log.info(f"Docker license re-registered (kicked instance {previous[:8]}...): key={key_id(license_key)} instance={instance_id[:8]}...")
     else:
-        log.info(f"Docker license registered: key={license_key[:8]}... instance={instance_id[:8]}...")
+        log.info(f"Docker license registered: key={key_id(license_key)} instance={instance_id[:8]}...")
 
     return JSONResponse({"ok": True})
 
@@ -298,14 +357,14 @@ async def license_heartbeat(request: Request) -> JSONResponse:
     # Relay restarted and lost state — accept and re-register this instance.
     if active is None:
         _docker_activations[license_key] = instance_id
-        log.info(f"Docker heartbeat re-registered after relay restart: key={license_key[:8]}... instance={instance_id[:8]}...")
+        log.info(f"Docker heartbeat re-registered after relay restart: key={key_id(license_key)} instance={instance_id[:8]}...")
         return JSONResponse({"valid": True})
 
     if active != instance_id:
-        log.info(f"Docker heartbeat kicked: key={license_key[:8]}... instance={instance_id[:8]}...")
+        log.info(f"Docker heartbeat kicked: key={key_id(license_key)} instance={instance_id[:8]}...")
         return JSONResponse({"valid": False, "reason": "kicked"}, status_code=403)
 
-    log.debug(f"Docker heartbeat OK: key={license_key[:8]}... instance={instance_id[:8]}...")
+    log.debug(f"Docker heartbeat OK: key={key_id(license_key)} instance={instance_id[:8]}...")
     return JSONResponse({"valid": True})
 
 
@@ -411,7 +470,7 @@ async def tunnel_endpoint(ws: WebSocket) -> None:
     tunnel = tunnels[token]
     tunnel.ws = ws
     tunnel.last_seen = time.time()
-    log.info(f"Tunnel connected: {token[:8]}...")
+    log.info(f"Tunnel connected: {key_id(token)}")
 
     try:
         while True:
@@ -426,7 +485,7 @@ async def tunnel_endpoint(ws: WebSocket) -> None:
                 elif not slot.done():
                     slot.set_result(msg)
     except WebSocketDisconnect:
-        log.info(f"Tunnel disconnected: {token[:8]}...")
+        log.info(f"Tunnel disconnected: {key_id(token)}")
     finally:
         # Only clear tunnel.ws if this connection is still the active one.
         # A newer connection may have already replaced it.
@@ -557,7 +616,7 @@ async def client_registration(request: Request) -> JSONResponse:
         body = await request.json()
     except Exception:
         body = {}
-    log.info(f"Client registration request: {json.dumps(body)}")
+    log.info(f"Client registration: {body.get('client_name') or 'unnamed client'}")
 
     redirect_uris = body.get("redirect_uris", [])
     client_id = secrets.token_urlsafe(16)
@@ -585,7 +644,7 @@ async def client_registration_token(request: Request) -> JSONResponse:
     except Exception:
         body = {}
     token = request.path_params["token"]
-    log.info(f"Per-token client registration for tunnel: {token[:8]}...")
+    log.info(f"Per-token client registration for tunnel: {key_id(token)}")
     redirect_uris = body.get("redirect_uris", [])
     client_id = f"air.{token}"
     return JSONResponse({
@@ -603,7 +662,7 @@ async def client_registration_token(request: Request) -> JSONResponse:
 async def authorize_get(request: Request) -> HTMLResponse:
     """Show the OAuth approval page."""
     params = dict(request.query_params)
-    log.info(f"GET /authorize params: {json.dumps(params)}")
+    # Don't log the parameters: client_id and resource contain the license key.
     redirect_uri    = params.get("redirect_uri", "")
     code_challenge  = params.get("code_challenge", "")
     state           = params.get("state", "")
@@ -683,7 +742,7 @@ async def authorize_post(request: Request) -> RedirectResponse:
         "redirect_uri": redirect_uri,
         "expires_at": time.time() + AUTH_CODE_TTL,
     }
-    log.info(f"Auth code issued for tunnel: {token[:8]}...")
+    log.info(f"Auth code issued for tunnel: {key_id(token)}")
 
     sep = "&" if "?" in redirect_uri else "?"
     location = f"{redirect_uri}{sep}code={code}&state={state}"
@@ -721,7 +780,7 @@ async def token_exchange(request: Request) -> JSONResponse:
         return JSONResponse({"error": "invalid_grant", "error_description": "PKCE verification failed"}, status_code=400)
 
     token = entry["token"]
-    log.info(f"Bearer token issued for tunnel: {token[:8]}...")
+    log.info(f"Bearer token issued for tunnel: {key_id(token)}")
     return JSONResponse({
         "access_token": token,
         "token_type": "bearer",
@@ -850,7 +909,7 @@ async def authorize_token_post(request: Request) -> RedirectResponse:
         "redirect_uri": redirect_uri,
         "expires_at": time.time() + AUTH_CODE_TTL,
     }
-    log.info(f"Auth code issued for tunnel (token path): {token[:8]}...")
+    log.info(f"Auth code issued for tunnel (token path): {key_id(token)}")
 
     sep = "&" if "?" in redirect_uri else "?"
     location = f"{redirect_uri}{sep}code={code}&state={state}"
