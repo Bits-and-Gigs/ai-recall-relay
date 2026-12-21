@@ -2,6 +2,8 @@
 
 ## Confirmed Working
 
+> Tested before the move to MCP SDK v2.x (December 2026). Re-test each of these on the current build before relying on this list.
+
 | Client | Notes |
 |--------|-------|
 | Claude Code | CLI-based; uses MCP over OAuth 2.1 |
