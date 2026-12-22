@@ -568,7 +568,7 @@ _APPROVE_PAGE = """\
 <body>
 <div class="card">
   <h1>Connect to AI Recall</h1>
-  <p>Claude Desktop wants to access your personal AI Recall memory.<br>
+  <p>An AI app wants to access your personal AI Recall memory.<br>
      Approving lets it capture, search, and browse your stored thoughts.</p>
   <div class="token">{token_display}</div>
   <form method="POST" action="{form_action}">
@@ -729,8 +729,8 @@ async def authorize_post(request: Request) -> RedirectResponse:
     if not token or token not in tunnels:
         return HTMLResponse(
             _ERROR_PAGE.format(
-                title="Invalid Token",
-                message="The AI Recall token is no longer valid. Please try again.",
+                title="Can’t reach AI Recall",
+                message="AI Recall can’t be reached right now. Make sure the AI Recall app is open on your computer and shows the relay as connected, then try again.",
             ),
             status_code=400,
         )
@@ -896,8 +896,8 @@ async def authorize_token_post(request: Request) -> RedirectResponse:
     if not token or token not in tunnels:
         return HTMLResponse(
             _ERROR_PAGE.format(
-                title="Invalid Token",
-                message="The AI Recall token is no longer valid. Please try again.",
+                title="Can’t reach AI Recall",
+                message="AI Recall can’t be reached right now. Make sure the AI Recall app is open on your computer and shows the relay as connected, then try again.",
             ),
             status_code=400,
         )
