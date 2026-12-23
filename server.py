@@ -171,6 +171,8 @@ class Approval:
 
 
 APPROVAL_TTL = 300        # 5 minutes to answer
+# The app's window opens on top of the browser, so the page gets a few seconds to be read first.
+HEAD_START = float(os.getenv("APPROVAL_HEAD_START", "4"))
 PAGE_GONE_AFTER = 75      # no poll for this long = the browser page was closed (hidden tabs poll slowly)
 approvals: dict[str, Approval] = {}
 
@@ -830,9 +832,11 @@ def _approval_answer(tunnel: Tunnel, msg: dict) -> None:
         _finish(approval, msg["status"])
 
 
-async def _watch(approval: Approval) -> None:
-    """Withdraw the request if nobody answers, the page is closed, or the app goes away."""
+async def _watch(approval: Approval, request: dict) -> None:
+    """Put the request to the app, then withdraw it if nobody answers, the page is closed, or the app goes away."""
     try:
+        await asyncio.sleep(HEAD_START)
+        await _tell(tunnels.get(approval.connection), request)
         while approval.status == "waiting":
             await asyncio.sleep(1)
             now, tunnel = time.time(), tunnels.get(approval.connection)
@@ -886,20 +890,19 @@ async def authorize(request: Request) -> Response:
         expires_at=time.time() + APPROVAL_TTL,
     )
     approvals[approval.id] = approval
-    task = asyncio.create_task(_watch(approval))
-    _watchers.add(task); task.add_done_callback(_watchers.discard)
-    await _tell(tunnel, {
+    task = asyncio.create_task(_watch(approval, {
         # The app gets a hash: only the browser page has the ID that collects the answer.
         "type": "approval_request", "id": _sha(approval.id), "app": client["n"],
         "where": _where(redirect_uri), "number": approval.number, "expires_in": APPROVAL_TTL,
-    })
+    }))
+    _watchers.add(task); task.add_done_callback(_watchers.discard)
     log.info(f"Login waiting for approval: connection {key_id(connection)}")
     return _page(
-        "Approve this in AI Recall",
-        f"{client['n']} is asking to use your memories. On your computer, AI Recall is showing this number. "
-        "If it matches, click Allow.",
+        "Remember this number",
+        f"{client['n']} wants to use your memories. In a few seconds, AI Recall will open on your computer "
+        "and ask you about it. Click Allow there if it shows the same number.",
         body=f'<div class="number waiting">{approval.number}</div>'
-             '<p class="small waiting">Can\'t see it? Open AI Recall on the computer it\'s installed on. '
+             '<p class="small waiting">Didn\'t open? Open AI Recall yourself on the computer it\'s installed on. '
              'Keep this page open.</p>',
         approval_id=approval.id,
     )
