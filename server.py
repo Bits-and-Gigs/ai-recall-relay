@@ -1,31 +1,38 @@
 """
 AI Recall Relay Server
+======================
+Bridges AI clients (Claude, ChatGPT, etc.) to an AI Recall app running on someone's computer.
 
-A lightweight WebSocket-based tunnel relay. AI clients connect via HTTPS;
-the relay forwards traffic to user apps over persistent WebSocket tunnels.
+The app keeps a WebSocket open to this server. AI clients speak plain MCP over HTTPS to
+/{connection}/mcp, and each request is passed down that WebSocket and answered by the app.
 
-Routes:
-  POST /register                              — App registers, gets a token
-  POST /license/activate                      — Docker startup registration (kicks previous instance)
-  POST /license/heartbeat                     — Docker daily liveness check
-  POST /admin/tokens                          — Add tokens to whitelist (private mode only)
-  DELETE /admin/tokens                        — Remove tokens from whitelist (private mode only)
-  GET  /admin/stats                           — Per-token request stats (private mode only)
-  WS   /tunnel/{token}                        — App opens WebSocket tunnel
-  GET  /.well-known/oauth-authorization-server — OAuth 2.1 metadata
-  GET  /.well-known/oauth-protected-resource   — Resource metadata
-  GET  /authorize                             — OAuth approval page
-  POST /authorize                             — Process approval, redirect with code
-  POST /token                                 — Exchange code for bearer token
-  *    /{token}/mcp[/...]                     — AI clients hit MCP via relay
+Who can do what:
+  - The license key proves the app's side. It's sent only in the Authorization header of
+    /register and /tunnel, never in a URL.
+  - The connection ID is the public part: it's in the MCP URL. It's a hash of the key and a
+    random number the app keeps, so only that app can open its tunnel, and knowing it gives
+    away nothing. The app can change it by picking a new number.
+  - Each AI client gets its own access token, created and checked by the app, and only after
+    someone clicks Allow in the app. The relay passes tokens along and never stores them.
+
+Endpoints:
+  POST /register                               App checks its key, gets its MCP URL
+  WS   /tunnel                                 App opens its tunnel
+  GET  /.well-known/oauth-*                    OAuth 2.1 discovery (also per connection)
+  POST /register/client[/{connection}]         Dynamic client registration (RFC 7591)
+  GET  [/{connection}]/authorize               "Approve this in AI Recall" page
+  GET  /authorize/status                       That page asks for the answer here
+  POST /token                                  Exchange the code for the app's access token
+  *    /{connection}/mcp[/...]                 AI clients reach the app
+  GET  /health
 
 Modes:
-  Public (default): any well-formed token is accepted on /register.
-  Private: set TOKENS_FILE=/path/to/tokens.txt and ADMIN_SECRET=<secret>.
-           Only tokens listed in the file are accepted. New tokens can be
-           added at runtime via POST /admin/tokens without a restart.
+  Public (default): any well-formed license key is accepted.
+  Private: set TOKENS_FILE=/path/to/tokens.txt and ADMIN_SECRET=<secret>. Only listed keys are
+           accepted; add more with POST /admin/tokens, without a restart.
 
-The relay is stateless (in-memory token→tunnel map). It holds no user data.
+State is in memory only: live tunnels, and logins in progress. A restart loses nothing that
+matters: apps reconnect by themselves, and client IDs are signed rather than stored.
 Deploy on Fly.io or any platform that terminates TLS upstream.
 """
 
@@ -33,15 +40,17 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Union
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
@@ -74,7 +83,7 @@ def key_id(key: str | None) -> str:
 _ROUTE_WORDS = {
     "", ".well-known", "oauth-authorization-server", "oauth-protected-resource",
     "authorize", "token", "register", "client", "tunnel", "license", "activate",
-    "heartbeat", "admin", "tokens", "stats", "health", "mcp", "messages", "favicon.ico",
+    "heartbeat", "admin", "tokens", "stats", "status", "health", "mcp", "messages", "favicon.ico",
 }
 
 
@@ -83,8 +92,8 @@ def _looks_like_key(segment: str) -> bool:
 
 
 def redact_path(path: str) -> str:
-    """Drop the query string (OAuth parameters) and replace any path segment that is a
-    license key with its ID: /{key}/mcp and /tunnel/{key} both carry one."""
+    """Drop the query string (OAuth parameters) and replace any path segment that isn't one of
+    ours with its ID: connection IDs, and license keys from URLs in the old format."""
     path = path.split("?", 1)[0]
     parts = path.split("/")
     return "/".join(key_id(p) if p and _looks_like_key(p) else p for p in parts)
@@ -92,10 +101,10 @@ def redact_path(path: str) -> str:
 
 class _AccessLogRedactor(logging.Filter):
     """uvicorn's access log prints the client IP and the request path, and relay paths
-    contain the license key. Redact the path and drop the IP address."""
+    contain the connection ID. Redact the path and drop the IP address."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        # uvicorn.error also carries the WebSocket handshake lines ("WebSocket /tunnel/{key}");
+        # uvicorn.error also carries the WebSocket handshake lines ("WebSocket /tunnel");
         # leave its other messages alone.
         if record.name == "uvicorn.error" and "WebSocket" not in str(record.msg):
             return True
@@ -126,16 +135,46 @@ Pending = Union[asyncio.Future, asyncio.Queue]
 
 @dataclass
 class Tunnel:
-    token: str
-    ws: WebSocket | None = None
+    """A connected app. Only live ones are kept."""
+    id: str                     # connection ID
+    key: str                    # license key
+    ws: WebSocket
     pending: dict[str, Pending] = field(default_factory=dict)
-    created_at: float = field(default_factory=time.time)
-    last_seen: float = field(default_factory=time.time)
+    # Hashes of access tokens the app has accepted since it connected (see _allow_request).
+    proven: set[str] = field(default_factory=set)
 
 
-tunnels: dict[str, Tunnel] = {}
+tunnels: dict[str, Tunnel] = {}      # connection ID → tunnel
+_live_by_key: dict[str, Tunnel] = {}  # license key → its one live tunnel
 
-# Short-lived auth codes: code → {token, code_challenge, redirect_uri, state, expires_at}
+# WebSocket close codes the app understands.
+CLOSE_BAD_KEY = 4001      # the license key isn't valid (any more)
+CLOSE_REPLACED = 4002     # the same license connected from another computer
+CLOSE_IN_USE = 4003       # another computer has this license connected, and we didn't ask to take over
+
+
+@dataclass
+class Approval:
+    """A login waiting for someone to click Allow in the app."""
+    id: str                     # secret: only the browser page that started it has it
+    connection: str
+    redirect_uri: str
+    code_challenge: str
+    state: str
+    client_id: str
+    number: str
+    expires_at: float
+    status: str = "waiting"     # waiting, allowed, refused, expired, busy, paused, offline
+    minutes: int = 0            # with "paused": how long
+    last_poll: float = field(default_factory=time.time)
+    redirect: str = ""          # where the page goes next, once decided
+
+
+APPROVAL_TTL = 300        # 5 minutes to answer
+PAGE_GONE_AFTER = 75      # no poll for this long = the browser page was closed (hidden tabs poll slowly)
+approvals: dict[str, Approval] = {}
+
+# Short-lived auth codes: code → {approval, expires_at}
 auth_codes: dict[str, dict] = {}
 
 # ---------------------------------------------------------------------------
@@ -170,6 +209,7 @@ _load_whitelist()
 # ---------------------------------------------------------------------------
 
 RATE_LIMIT_RPM = int(os.getenv("RATE_LIMIT_RPM", "30"))
+LOGIN_RPM = int(os.getenv("LOGIN_RPM", "6"))   # login pages per license (each asks its owner)
 MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", str(1024 * 1024)))  # 1MB default
 STATS_TOP_N = int(os.getenv("STATS_TOP_N", "100"))
 
@@ -190,19 +230,25 @@ def _record_request(token: str, body_bytes: int = 0) -> None:
     stats["total_bytes"] += body_bytes
 
 
-def _check_rate_limit(token: str) -> bool:
+def _check_rate_limit(bucket_id: str, rpm: int | None = None) -> bool:
     """Return True if the request is allowed, False if rate limit exceeded."""
+    rpm = rpm or RATE_LIMIT_RPM
     now = time.time()
-    if token not in _rate_buckets:
-        _rate_buckets[token] = [float(RATE_LIMIT_RPM), now]
-    bucket = _rate_buckets[token]
-    elapsed = now - bucket[1]
+    bucket = _rate_buckets.setdefault(bucket_id, [float(rpm), now])
+    bucket[0] = min(rpm, bucket[0] + (now - bucket[1]) * (rpm / 60.0))
     bucket[1] = now
-    bucket[0] = min(RATE_LIMIT_RPM, bucket[0] + elapsed * (RATE_LIMIT_RPM / 60.0))
     if bucket[0] < 1.0:
         return False
     bucket[0] -= 1.0
     return True
+
+
+def _allow_request(tunnel: Tunnel, access_token: str) -> bool:
+    """Rate limit. Tokens the app hasn't accepted yet share a small allowance of their own, so
+    someone who only has the URL can't use up the owner's by sending made-up tokens."""
+    if _sha(access_token) in tunnel.proven:
+        return _check_rate_limit(tunnel.key)
+    return _check_rate_limit(f"unproven:{tunnel.id}", 20)
 
 
 # ---------------------------------------------------------------------------
@@ -223,47 +269,83 @@ def _verify_pkce(verifier: str, challenge: str) -> bool:
     return computed == challenge
 
 
-def _token_from_resource(resource: str) -> str | None:
-    """Extract tunnel token from a resource URL like https://relay.../TOKEN/mcp."""
-    path = urlparse(resource).path          # e.g. /TOKEN/mcp
-    parts = [p for p in path.split("/") if p]
-    return parts[0] if parts else None
+def _sha(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
-def _check_bearer(request: Request, token: str) -> bool:
-    auth = request.headers.get("authorization", "")
-    if not auth.startswith("Bearer "):
-        return False
-    return auth[7:] == token and token in tunnels
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def _unauthorized(request: Request, token: str = "") -> JSONResponse:
-    base = _relay_base(request)
-    # Include the token in the resource_metadata URL so the OAuth client
-    # discovers per-token resource metadata (resource = {base}/{token}/mcp),
-    # which it then passes back to /authorize as the resource parameter.
-    metadata_url = (
-        f"{base}/{token}/.well-known/oauth-protected-resource"
-        if token else
-        f"{base}/.well-known/oauth-protected-resource"
-    )
+_NONCE = re.compile(r"[A-Za-z0-9_-]{22,64}")
+_OLD_FORMAT = re.compile(r"(air|bwz)-", re.I)
+
+
+def connection_id(key: str, nonce: str) -> str:
+    """The public ID in the MCP URL. The app computes the same (airecall/app/connection.py)."""
+    return "c-" + _b64(hashlib.sha256(f"airecall-connection:{key}:{nonce}".encode()).digest()[:24])
+
+
+def _bearer(headers) -> str:
+    auth = headers.get("authorization", "")
+    return auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+
+
+def _app_identity(headers) -> tuple[str, str] | None:
+    """(license key, connection ID) from an app's request, or None if the key isn't valid."""
+    key, nonce = _bearer(headers), headers.get("x-connection-nonce", "")
+    if not _NONCE.fullmatch(nonce) or len(key) < 16:
+        return None
+    if _valid_tokens is not None and key not in _valid_tokens:
+        return None
+    return key, connection_id(key, nonce)
+
+
+def _connection_from_resource(resource: str) -> str:
+    """The connection ID in a resource URL like https://relay.../CONNECTION/mcp."""
+    return next((p for p in urlparse(resource).path.split("/") if p), "")
+
+
+def _unauthorized(request: Request, connection: str) -> JSONResponse:
+    # Name the connection in the metadata URL, so the client discovers this connection's own
+    # login (and passes the resource back to /authorize).
+    metadata_url = f"{_relay_base(request)}/{connection}/.well-known/oauth-protected-resource"
     return JSONResponse(
         {"error": "unauthorized"},
         status_code=401,
-        headers={
-            "WWW-Authenticate": (
-                f'Bearer realm="AI Recall",'
-                f' resource_metadata="{metadata_url}"'
-            )
-        },
+        headers={"WWW-Authenticate": f'Bearer realm="AI Recall", resource_metadata="{metadata_url}"'},
     )
 
 
-def _purge_expired_codes() -> None:
-    now = time.time()
-    expired = [c for c, v in auth_codes.items() if v["expires_at"] < now]
-    for c in expired:
-        del auth_codes[c]
+def _old_format() -> JSONResponse:
+    return JSONResponse(
+        {"error": "This AI Recall URL is in an old format. Copy the new one from the AI Recall app."},
+        status_code=404,
+    )
+
+
+_OFFLINE = "This AI Recall app is currently offline. The user's computer may be asleep or the app is closed."
+
+
+async def _ask(tunnel: Tunnel, message: dict, timeout: float) -> dict:
+    """Send the app a message and wait for its answer (matched by id)."""
+    future: asyncio.Future = asyncio.get_running_loop().create_future()
+    tunnel.pending[message["id"]] = future
+    try:
+        await tunnel.ws.send_text(json.dumps(message))
+        return await asyncio.wait_for(future, timeout=timeout)
+    except (RuntimeError, WebSocketDisconnect) as e:   # the socket closed under us
+        raise ConnectionError("Tunnel disconnected") from e
+    finally:
+        tunnel.pending.pop(message["id"], None)
+
+
+async def _tell(tunnel: Tunnel | None, message: dict) -> None:
+    if tunnel:
+        try:
+            await tunnel.ws.send_text(json.dumps(message))
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -271,42 +353,13 @@ def _purge_expired_codes() -> None:
 # ---------------------------------------------------------------------------
 
 async def register(request: Request) -> JSONResponse:
-    body = await request.json()
-    token = body.get("token")
-
-    # Private mode: validate token against whitelist before doing anything else.
-    if _valid_tokens is not None:
-        if not token or token not in _valid_tokens:
-            return JSONResponse({"error": "Invalid or missing license key"}, status_code=403)
-        if token not in tunnels:
-            tunnels[token] = Tunnel(token=token)
-            log.info(f"New tunnel registered (private): {key_id(token)}")
-        else:
-            tunnels[token].last_seen = time.time()
-            log.info(f"Re-registered tunnel (private): {key_id(token)}")
-        base = _relay_base(request)
-        return JSONResponse({"token": token, "mcp_url": f"{base}/{token}/mcp"})
-
-    # Public mode: accept any well-formed token or generate a new one.
-    if token and len(token) >= 16:
-        # Accept any well-formed token, even after a relay restart.
-        # Tokens have 192 bits of entropy — guessing one is not feasible.
-        if token not in tunnels:
-            tunnels[token] = Tunnel(token=token)
-            log.info(f"Reclaimed token after restart: {key_id(token)}")
-        else:
-            tunnels[token].last_seen = time.time()
-            log.info(f"Re-registered tunnel: {key_id(token)}")
-    else:
-        token = secrets.token_urlsafe(24)
-        tunnels[token] = Tunnel(token=token)
-        log.info(f"New tunnel registered: {key_id(token)}")
-
-    base = _relay_base(request)
-    return JSONResponse({
-        "token": token,
-        "mcp_url": f"{base}/{token}/mcp",
-    })
+    """The app checks its license key and learns its MCP URL. Nothing is stored."""
+    if not request.headers.get("x-connection-nonce"):
+        return JSONResponse({"error": "This version of AI Recall is too old for the relay. Please update it."}, status_code=426)
+    identity = _app_identity(request.headers)
+    if not identity:
+        return JSONResponse({"error": "Invalid or missing license key"}, status_code=403)
+    return JSONResponse({"connection_id": identity[1], "mcp_url": f"{_relay_base(request)}/{identity[1]}/mcp"})
 
 
 async def license_activate(request: Request) -> JSONResponse:
@@ -408,7 +461,8 @@ async def admin_remove_tokens(request: Request) -> JSONResponse:
     removed = [t for t in (str(t).strip() for t in remove) if t and t in _valid_tokens]
     for t in removed:
         _valid_tokens.discard(t)
-        tunnels.pop(t, None)
+        if tunnel := _live_by_key.get(t):
+            await _drop(tunnel, CLOSE_BAD_KEY, "License key removed")
         _token_stats.pop(t, None)
         _rate_buckets.pop(t, None)
     if removed and _TOKENS_FILE:
@@ -441,7 +495,7 @@ async def admin_stats(request: Request) -> JSONResponse:
         days_active = max((now - issued_at) / 86400.0, 1 / 1440.0)
         rows.append({
             "token": token,
-            "connected": token in tunnels and tunnels[token].ws is not None,
+            "connected": token in _live_by_key,
             "requests": requests,
             "requests_per_day": round(requests / days_active, 2),
             "avg_bytes_per_request": round(total_bytes / requests, 1) if requests else 0,
@@ -450,7 +504,7 @@ async def admin_stats(request: Request) -> JSONResponse:
         })
     return JSONResponse({
         "total_tokens": len(_valid_tokens),
-        "active_tunnels": sum(1 for t in tunnels.values() if t.ws is not None),
+        "active_tunnels": len(tunnels),
         "top_by_requests_per_day": sorted(rows, key=lambda r: r["requests_per_day"], reverse=True)[:STATS_TOP_N],
         "top_by_avg_bytes": sorted(rows, key=lambda r: r["avg_bytes_per_request"], reverse=True)[:STATS_TOP_N],
     })
@@ -460,43 +514,64 @@ async def admin_stats(request: Request) -> JSONResponse:
 # WebSocket tunnel endpoint
 # ---------------------------------------------------------------------------
 
-async def tunnel_endpoint(ws: WebSocket) -> None:
-    token = ws.path_params["token"]
-    if token not in tunnels:
-        await ws.close(code=4001, reason="Unknown token")
-        return
+def _forget(tunnel: Tunnel) -> None:
+    """Take a tunnel out of service and fail whatever was waiting on it."""
+    if tunnels.get(tunnel.id) is tunnel:
+        del tunnels[tunnel.id]
+    if _live_by_key.get(tunnel.key) is tunnel:
+        del _live_by_key[tunnel.key]
+    _rate_buckets.pop(f"unproven:{tunnel.id}", None)
+    for slot in list(tunnel.pending.values()):
+        if isinstance(slot, asyncio.Queue):
+            slot.put_nowait({"type": "sse_end"})
+        elif not slot.done():
+            slot.set_exception(ConnectionError("Tunnel disconnected"))
+    tunnel.pending.clear()
 
-    await ws.accept()
-    tunnel = tunnels[token]
-    tunnel.ws = ws
-    tunnel.last_seen = time.time()
-    log.info(f"Tunnel connected: {key_id(token)}")
+
+async def _drop(tunnel: Tunnel, code: int, reason: str) -> None:
+    _forget(tunnel)
+    try:
+        await tunnel.ws.close(code=code, reason=reason)
+    except Exception:
+        pass   # already gone
+
+
+async def tunnel_endpoint(ws: WebSocket) -> None:
+    identity = _app_identity(ws.headers)
+    await ws.accept()   # first, so the app gets the close code rather than a bare HTTP error
+    if not identity:
+        await ws.close(code=CLOSE_BAD_KEY, reason="Invalid license key")
+        return
+    key, conn = identity
+
+    # One computer per license at a time. The other one is told, so it doesn't go on saying
+    # "connected" while nothing reaches it.
+    if other := _live_by_key.get(key):
+        if other.id != conn and ws.headers.get("x-connection-takeover") != "1":
+            await ws.close(code=CLOSE_IN_USE, reason="In use on another computer")
+            return
+        await _drop(other, CLOSE_REPLACED, "Connected from another computer")
+
+    tunnel = Tunnel(id=conn, key=key, ws=ws)
+    tunnels[conn] = _live_by_key[key] = tunnel
+    log.info(f"Tunnel connected: {key_id(key)} (connection {key_id(conn)})")
 
     try:
         while True:
-            data = await ws.receive_text()
-            msg = json.loads(data)
-            req_id = msg.get("id")
-            if req_id and req_id in tunnel.pending:
-                slot = tunnel.pending[req_id]
-                if isinstance(slot, asyncio.Queue):
-                    # SSE stream: enqueue each event chunk
-                    await slot.put(msg)
-                elif not slot.done():
-                    slot.set_result(msg)
-    except WebSocketDisconnect:
-        log.info(f"Tunnel disconnected: {key_id(token)}")
+            msg = json.loads(await ws.receive_text())
+            if msg.get("type") == "approval":
+                _approval_answer(tunnel, msg)
+                continue
+            slot = tunnel.pending.get(msg.get("id"))
+            if isinstance(slot, asyncio.Queue):
+                slot.put_nowait(msg)      # SSE stream: each event chunk
+            elif slot is not None and not slot.done():
+                slot.set_result(msg)
+    except (WebSocketDisconnect, RuntimeError):
+        log.info(f"Tunnel disconnected: {key_id(key)}")
     finally:
-        # Only clear tunnel.ws if this connection is still the active one.
-        # A newer connection may have already replaced it.
-        if tunnel.ws is ws:
-            tunnel.ws = None
-            for slot in list(tunnel.pending.values()):
-                if isinstance(slot, asyncio.Queue):
-                    await slot.put({"type": "sse_end"})
-                elif not slot.done():
-                    slot.set_exception(ConnectionError("Tunnel disconnected"))
-            tunnel.pending.clear()
+        _forget(tunnel)
 
 
 # ---------------------------------------------------------------------------
@@ -526,15 +601,17 @@ async def oauth_protected_resource(request: Request) -> JSONResponse:
     })
 
 
-async def oauth_protected_resource_token(request: Request) -> JSONResponse:
-    """Per-token resource metadata — resource identifies the specific MCP URL.
+async def oauth_protected_resource_connection(request: Request) -> JSONResponse:
+    """Per-connection resource metadata — resource identifies the specific MCP URL.
 
-    Points authorization_servers at the per-token issuer ({base}/{token}) so
-    clients follow RFC 8414 path-based discovery to /{token}/authorize instead
-    of falling back to the root /authorize (which doesn't know the token).
+    Points authorization_servers at the per-connection issuer ({base}/{connection}) so
+    clients follow RFC 8414 path-based discovery to /{connection}/authorize instead
+    of falling back to the root /authorize (which may not know the connection).
     """
     base = _relay_base(request)
-    token = request.path_params["token"]
+    token = request.path_params["connection"]
+    if _OLD_FORMAT.match(token):
+        return _old_format()
     return JSONResponse({
         "resource": f"{base}/{token}/mcp",
         "authorization_servers": [f"{base}/{token}"],
@@ -542,268 +619,364 @@ async def oauth_protected_resource_token(request: Request) -> JSONResponse:
     })
 
 
-_APPROVE_PAGE = """\
-<!doctype html>
+# ── Client registration ─────────────────────────────────────────────────────
+# A client ID carries what the client registered, signed, so there's nothing to store and it
+# still works after a restart (clients keep theirs for months).
+
+_CLIENT_SECRET = hashlib.sha256(b"client-id:" + (_LOG_ID_SECRET or secrets.token_bytes(32))).digest()
+_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+
+
+def _sign(payload: str) -> str:
+    return _b64(hmac.new(_CLIENT_SECRET, payload.encode(), hashlib.sha256).digest()[:16])
+
+
+def _make_client_id(name: str, redirect_uris: list[str], connection: str) -> str:
+    payload = _b64(json.dumps({"n": name, "r": redirect_uris, "c": connection}, separators=(",", ":")).encode())
+    return f"air.{payload}.{_sign(payload)}"
+
+
+def _read_client_id(client_id: str) -> dict | None:
+    try:
+        prefix, payload, signature = client_id.split(".")
+        if prefix != "air" or not hmac.compare_digest(signature, _sign(payload)):
+            return None
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (ValueError, TypeError):
+        return None
+
+
+def _valid_redirect(uri: object) -> bool:
+    """https anywhere, http only to this computer, or an app's own scheme (cursor://...)."""
+    if not isinstance(uri, str) or len(uri) > 512 or not uri.isprintable() or " " in uri:
+        return False
+    try:
+        u = urlparse(uri)
+        if u.fragment:
+            return False
+        if u.scheme == "https":
+            return bool(u.hostname)
+        if u.scheme == "http":
+            return u.hostname in _LOOPBACK
+        return bool(re.fullmatch(r"[a-z][a-z0-9+.-]{2,}", u.scheme)) and "://" in uri and u.scheme not in {
+            "javascript", "data", "vbscript", "file", "blob", "about", "view-source", "ftp"}
+    except ValueError:
+        return False
+
+
+def _redirect_matches(uri: str, registered: list[str]) -> bool:
+    if uri in registered:
+        return True
+    # Apps on the computer listen on whatever port is free (RFC 8252 §7.3).
+    try:
+        u = urlparse(uri)
+        if u.scheme != "http" or u.hostname not in _LOOPBACK:
+            return False
+        return any(
+            (r.scheme, r.hostname, r.path, r.query) == (u.scheme, u.hostname, u.path, u.query)
+            for r in map(urlparse, registered)
+        )
+    except ValueError:
+        return False
+
+
+def _where(redirect_uri: str) -> str:
+    """Where the login goes back to, for the person deciding: "claude.ai", or "" for an app on
+    a computer (any computer: a loopback address doesn't say whose)."""
+    u = urlparse(redirect_uri)
+    return (u.hostname or "") if u.scheme == "https" else ""
+
+
+def _clean_name(name: object) -> str:
+    text = "".join(c for c in str(name or "") if c.isprintable()).strip()
+    return text[:60] or "An AI app"
+
+
+async def client_registration(request: Request) -> JSONResponse:
+    """RFC 7591 dynamic client registration, for the relay or for one connection."""
+    connection = request.path_params.get("connection", "")
+    if _OLD_FORMAT.match(connection):
+        return _old_format()
+    try:
+        body = await request.json()
+        uris = body.get("redirect_uris")
+    except Exception:
+        body, uris = {}, None
+    if not isinstance(uris, list) or not 1 <= len(uris) <= 10 or not all(map(_valid_redirect, uris)):
+        return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
+    name = _clean_name(body.get("client_name"))
+    log.info(f"Client registration: {name}")
+    return JSONResponse({
+        "client_id": _make_client_id(name, uris, connection),
+        "client_id_issued_at": int(time.time()),
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+        "redirect_uris": uris,
+        "client_name": name,
+        "scope": str(body.get("scope") or ""),
+    }, status_code=201)
+
+
+# ── The page people see in the browser ──────────────────────────────────────
+
+_PAGE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
 <title>Connect to AI Recall</title>
-<style>
-  body {{ font-family: system-ui, sans-serif; background: #0f0f0f; color: #e5e5e5;
-          display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
-  .card {{ background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 12px;
-           padding: 2rem 2.5rem; max-width: 420px; width: 100%; text-align: center; }}
-  h1 {{ font-size: 1.4rem; margin: 0 0 0.5rem; color: #fff; }}
-  p  {{ color: #999; font-size: 0.9rem; margin: 0 0 1.5rem; line-height: 1.5; }}
-  .token {{ background: #111; border: 1px solid #333; border-radius: 6px;
-            padding: 0.4rem 0.8rem; font-family: monospace; font-size: 0.85rem;
-            color: #7dd3fc; margin-bottom: 1.5rem; display: inline-block; }}
-  button {{ background: #2563eb; color: #fff; border: none; border-radius: 8px;
-            padding: 0.7rem 2rem; font-size: 1rem; cursor: pointer; width: 100%; }}
-  button:hover {{ background: #1d4ed8; }}
-  .error {{ color: #f87171; }}
+<style nonce="{nonce}">
+  body {{ font-family: system-ui, sans-serif; background: #000; color: #e8e9f5; display: flex;
+          align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 1rem; box-sizing: border-box; }}
+  .card {{ background: #0b0c1a; border: 1px solid #2b2d55; border-radius: 16px; padding: 2rem 2.5rem;
+           max-width: 440px; width: 100%; text-align: center; box-sizing: border-box; }}
+  h1 {{ font-size: 1.4rem; margin: 0 0 .75rem; color: #fff; }}
+  p {{ color: #b4b7d9; font-size: 1rem; margin: 0 0 1.25rem; line-height: 1.5; }}
+  p:last-child {{ margin-bottom: 0; }}
+  .number {{ font-size: 3.5rem; font-weight: 700; letter-spacing: .08em; color: #2cf5ff; margin: 0 0 1.25rem; }}
+  .small {{ font-size: .875rem; }}
+  button {{ background: #2cf5ff; color: #000; border: 0; border-radius: 10px; padding: .7rem 1.5rem;
+            font: inherit; font-weight: 600; cursor: pointer; }}
 </style>
 </head>
 <body>
-<div class="card">
-  <h1>Connect to AI Recall</h1>
-  <p>An AI app wants to access your personal AI Recall memory.<br>
-     Approving lets it capture, search, and browse your stored thoughts.</p>
-  <div class="token">{token_display}</div>
-  <form method="POST" action="{form_action}">
-    <input type="hidden" name="token" value="{token}">
-    <input type="hidden" name="redirect_uri" value="{redirect_uri}">
-    <input type="hidden" name="code_challenge" value="{code_challenge}">
-    <input type="hidden" name="state" value="{state}">
-    <button type="submit">Approve</button>
-  </form>
-</div>
+<main class="card" aria-live="polite">
+  <h1 id="title">{title}</h1>
+  <p id="message">{message}</p>
+  {body}
+</main>
+{script}
 </body>
 </html>
 """
 
-_ERROR_PAGE = """\
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>AI Recall — Error</title>
-<style>
-  body {{ font-family: system-ui, sans-serif; background: #0f0f0f; color: #e5e5e5;
-          display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
-  .card {{ background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 12px;
-           padding: 2rem 2.5rem; max-width: 420px; width: 100%; text-align: center; }}
-  h1 {{ font-size: 1.4rem; margin: 0 0 1rem; color: #f87171; }}
-  p  {{ color: #999; font-size: 0.9rem; margin: 0; line-height: 1.5; }}
-</style>
-</head>
-<body>
-<div class="card">
-  <h1>{title}</h1>
-  <p>{message}</p>
-</div>
-</body>
-</html>
-"""
+_WAIT_SCRIPT = """<script nonce="{nonce}">
+  const id = {id}, title = document.getElementById("title"), message = document.getElementById("message");
+  const show = (t, m, retry) => {{
+    title.textContent = t; message.textContent = m;
+    document.querySelectorAll(".waiting").forEach(e => e.remove());
+    if (retry) {{
+      const b = document.createElement("button");
+      b.textContent = "Try again"; b.onclick = () => location.reload();
+      message.after(b);
+    }}
+  }};
+  const done = {{
+    allowed: ["Connected", "You can go back to your AI app."],
+    refused: ["Not connected", "You chose not to allow this app."],
+    expired: ["No answer in time", "Nobody answered in AI Recall, so the app wasn't connected."],
+    busy: ["Another app is waiting", "AI Recall is already asking about another app. Answer that one first.", true],
+    offline: ["AI Recall is offline", "Make sure the AI Recall app is open on your computer and says it's connected.", true],
+  }};
+  async function check() {{
+    let r;
+    try {{ r = await (await fetch("/authorize/status", {{ headers: {{ "X-Approval": id }}, cache: "no-store" }})).json(); }}
+    catch (e) {{ return setTimeout(check, 3000); }}
+    if (r.status === "waiting") return setTimeout(check, 1500);
+    if (r.status === "paused") show("Try again later", "AI Recall isn't accepting new apps for about " + r.minutes
+      + " more minutes, after several requests that weren't allowed. You can lift this in AI Recall's settings.", true);
+    else show(...(done[r.status] || done.expired));
+    if (r.redirect) setTimeout(() => location.replace(r.redirect), r.status === "allowed" ? 300 : 2500);
+  }}
+  setTimeout(check, 1000);
+</script>"""
 
 
-async def client_registration(request: Request) -> JSONResponse:
-    """RFC 7591 dynamic client registration — required by Claude Desktop."""
-    # We don't track clients; client_id is not validated at the token endpoint.
-    # This endpoint exists solely to satisfy Claude Desktop's discovery requirement.
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    log.info(f"Client registration: {body.get('client_name') or 'unnamed client'}")
-
-    redirect_uris = body.get("redirect_uris", [])
-    client_id = secrets.token_urlsafe(16)
-    return JSONResponse({
-        "client_id": client_id,
-        "client_id_issued_at": int(time.time()),
-        "grant_types": body.get("grant_types", ["authorization_code"]),
-        "response_types": body.get("response_types", ["code"]),
-        "token_endpoint_auth_method": body.get("token_endpoint_auth_method", "none"),
-        "redirect_uris": redirect_uris,
-        "client_name": body.get("client_name", ""),
-        "scope": body.get("scope", ""),
-    }, status_code=201)
-
-
-async def client_registration_token(request: Request) -> JSONResponse:
-    """Per-token client registration — returns a client_id that encodes the token.
-
-    Because this endpoint URL differs from the root /register/client, clients
-    that properly use per-token discovery will register here fresh and receive
-    a token-encoded client_id. The authorize endpoint decodes the token from it.
-    """
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    token = request.path_params["token"]
-    log.info(f"Per-token client registration for tunnel: {key_id(token)}")
-    redirect_uris = body.get("redirect_uris", [])
-    client_id = f"air.{token}"
-    return JSONResponse({
-        "client_id": client_id,
-        "client_id_issued_at": int(time.time()),
-        "grant_types": body.get("grant_types", ["authorization_code"]),
-        "response_types": body.get("response_types", ["code"]),
-        "token_endpoint_auth_method": body.get("token_endpoint_auth_method", "none"),
-        "redirect_uris": redirect_uris,
-        "client_name": body.get("client_name", ""),
-        "scope": body.get("scope", ""),
-    }, status_code=201)
-
-
-async def authorize_get(request: Request) -> HTMLResponse:
-    """Show the OAuth approval page."""
-    params = dict(request.query_params)
-    # Don't log the parameters: client_id and resource contain the license key.
-    redirect_uri    = params.get("redirect_uri", "")
-    code_challenge  = params.get("code_challenge", "")
-    state           = params.get("state", "")
-    resource        = params.get("resource", "")
-
-    # Extract token from the resource URL (e.g. https://relay.../TOKEN/mcp)
-    token = _token_from_resource(resource) if resource else None
-
-    if not token:
-        return HTMLResponse(
-            _ERROR_PAGE.format(
-                title="Missing Token",
-                message=(
-                    "Could not identify your AI Recall instance. "
-                    "Make sure you copied the full URL from the AI Recall app."
-                ),
-            ),
-            status_code=400,
-        )
-
-    if token not in tunnels:
-        return HTMLResponse(
-            _ERROR_PAGE.format(
-                title="Unknown Instance",
-                message="This AI Recall token is not registered with the relay. "
-                        "Start the AI Recall app and try again.",
-            ),
-            status_code=404,
-        )
-
-    tunnel = tunnels[token]
-    if not tunnel.ws:
-        return HTMLResponse(
-            _ERROR_PAGE.format(
-                title="AI Recall is Offline",
-                message="Your AI Recall app is not currently connected to the relay. "
-                        "Make sure the app is running, then try again.",
-            ),
-            status_code=503,
-        )
-
-    token_display = token[:8] + "…"
+def _page(title: str, message: str, status: int = 200, body: str = "", approval_id: str = "") -> HTMLResponse:
+    nonce = secrets.token_urlsafe(16)
+    script = _WAIT_SCRIPT.format(nonce=nonce, id=json.dumps(approval_id)) if approval_id else ""
     return HTMLResponse(
-        _APPROVE_PAGE.format(
-            token=token,
-            token_display=token_display,
-            redirect_uri=redirect_uri,
-            code_challenge=code_challenge,
-            state=state,
-            form_action="/authorize",
-        )
+        _PAGE.format(nonce=nonce, title=html.escape(title), message=html.escape(message), body=body, script=script),
+        status_code=status,
+        headers={
+            "Content-Security-Policy": f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
+                                       "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store",
+        },
     )
 
 
-async def authorize_post(request: Request) -> RedirectResponse:
-    """Process approval: generate auth code and redirect back to client."""
-    _purge_expired_codes()
-    form = await request.form()
-    token          = str(form.get("token", ""))
-    redirect_uri   = str(form.get("redirect_uri", ""))
-    code_challenge = str(form.get("code_challenge", ""))
-    state          = str(form.get("state", ""))
+# ── Login: ask the app, wait for Allow ──────────────────────────────────────
 
-    if not token or token not in tunnels:
-        return HTMLResponse(
-            _ERROR_PAGE.format(
-                title="Can’t reach AI Recall",
-                message="AI Recall can’t be reached right now. Make sure the AI Recall app is open on your computer and shows the relay as connected, then try again.",
-            ),
-            status_code=400,
-        )
+def _finish(approval: Approval, status: str) -> None:
+    """Record the answer, once, and work out where the browser goes next."""
+    if approval.status != "waiting":
+        return
+    approval.status = status
+    if status == "allowed":
+        code = secrets.token_urlsafe(24)
+        auth_codes[code] = {"approval": approval, "expires_at": time.time() + AUTH_CODE_TTL}
+        answer = {"code": code}
+    elif status in ("refused", "expired"):
+        answer = {"error": "access_denied"}   # so the AI app stops waiting too
+    else:
+        return   # busy, paused, offline: stay on the page and offer to try again
+    if approval.state:
+        answer["state"] = approval.state
+    uri = approval.redirect_uri
+    approval.redirect = f"{uri}{'&' if urlparse(uri).query else '?'}{urlencode(answer)}"
 
-    code = secrets.token_urlsafe(16)
-    auth_codes[code] = {
-        "token": token,
-        "code_challenge": code_challenge,
-        "redirect_uri": redirect_uri,
-        "expires_at": time.time() + AUTH_CODE_TTL,
-    }
-    log.info(f"Auth code issued for tunnel: {key_id(token)}")
 
-    sep = "&" if "?" in redirect_uri else "?"
-    location = f"{redirect_uri}{sep}code={code}&state={state}"
-    return RedirectResponse(location, status_code=302)
+def _approval_answer(tunnel: Tunnel, msg: dict) -> None:
+    """The app says what happened to a request: allowed, refused, expired, busy or paused."""
+    # Matched by its public ID; an app can only answer for its own connection.
+    approval = next((a for a in approvals.values() if _sha(a.id) == msg.get("id") and a.connection == tunnel.id), None)
+    if approval and msg.get("status") in ("allowed", "refused", "expired", "busy", "paused"):
+        approval.minutes = max(1, min(60, int(msg.get("minutes") or 1)))
+        _finish(approval, msg["status"])
+
+
+async def _watch(approval: Approval) -> None:
+    """Withdraw the request if nobody answers, the page is closed, or the app goes away."""
+    try:
+        while approval.status == "waiting":
+            await asyncio.sleep(1)
+            now, tunnel = time.time(), tunnels.get(approval.connection)
+            if not tunnel:
+                _finish(approval, "offline")
+            elif now > approval.expires_at or now - approval.last_poll > PAGE_GONE_AFTER:
+                _finish(approval, "expired")
+                await _tell(tunnel, {"type": "approval_cancel", "id": _sha(approval.id)})
+        await asyncio.sleep(60)   # the page still has to pick up the answer
+    finally:
+        approvals.pop(approval.id, None)
+
+
+_watchers: set[asyncio.Task] = set()
+
+
+async def authorize(request: Request) -> Response:
+    """The page an AI app opens in the browser. Asks the app to show "X wants to connect"."""
+    q = request.query_params
+    if request.method == "HEAD" or "prefetch" in (request.headers.get("sec-purpose") or request.headers.get("purpose") or ""):
+        return Response(status_code=204)   # a link preview, not a person
+
+    client = _read_client_id(q.get("client_id", ""))
+    connection = (request.path_params.get("connection") or _connection_from_resource(q.get("resource", ""))
+                  or (client or {}).get("c", ""))
+    if not connection:
+        return _page("Which AI Recall?", "This link doesn't say which AI Recall to connect to. Make sure you "
+                     "copied the full URL from the AI Recall app.", 400)
+    if _OLD_FORMAT.match(connection):
+        return _page("This URL is out of date", "Copy the new MCP URL from the AI Recall app, and replace the "
+                     "old one in your AI app.", 404)
+    redirect_uri = q.get("redirect_uri", "")
+    # Don't send anyone to an address the app didn't register: that's how codes get stolen.
+    if not client or (client["c"] and client["c"] != connection) or not _redirect_matches(redirect_uri, client["r"]):
+        return _page("This login can't be used", "Remove AI Recall from your AI app, then add it again with the "
+                     "URL from the AI Recall app.", 400)
+    challenge = q.get("code_challenge", "")
+    if q.get("response_type") != "code" or q.get("code_challenge_method") != "S256" or not re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge):
+        return _page("This login can't be used", "Your AI app didn't use the secure login AI Recall needs. "
+                     "Check that it's up to date.", 400)
+    tunnel = tunnels.get(connection)
+    if not tunnel:
+        return _page("AI Recall is offline", "Make sure the AI Recall app is open on your computer and says it's "
+                     "connected, then reload this page.", 503)
+    if not _check_rate_limit(f"login:{tunnel.key}", LOGIN_RPM):
+        return _page("Too many tries", "Wait a minute, then reload this page.", 429)
+
+    approval = Approval(
+        id=secrets.token_urlsafe(24), connection=connection, redirect_uri=redirect_uri, code_challenge=challenge,
+        state=q.get("state", ""), client_id=q["client_id"], number=str(secrets.randbelow(90) + 10),
+        expires_at=time.time() + APPROVAL_TTL,
+    )
+    approvals[approval.id] = approval
+    task = asyncio.create_task(_watch(approval))
+    _watchers.add(task); task.add_done_callback(_watchers.discard)
+    await _tell(tunnel, {
+        # The app gets a hash: only the browser page has the ID that collects the answer.
+        "type": "approval_request", "id": _sha(approval.id), "app": client["n"],
+        "where": _where(redirect_uri), "number": approval.number, "expires_in": APPROVAL_TTL,
+    })
+    log.info(f"Login waiting for approval: connection {key_id(connection)}")
+    return _page(
+        "Approve this in AI Recall",
+        f"{client['n']} is asking to use your memories. On your computer, AI Recall is showing this number. "
+        "If it matches, click Allow.",
+        body=f'<div class="number waiting">{approval.number}</div>'
+             '<p class="small waiting">Can\'t see it? Open AI Recall on the computer it\'s installed on. '
+             'Keep this page open.</p>',
+        approval_id=approval.id,
+    )
+
+
+async def authorize_status(request: Request) -> JSONResponse:
+    approval = approvals.get(request.headers.get("x-approval", ""))
+    if not approval:
+        return JSONResponse({"status": "expired"}, headers={"Cache-Control": "no-store"})
+    approval.last_poll = time.time()
+    return JSONResponse(
+        {"status": approval.status, "redirect": approval.redirect, "minutes": approval.minutes},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _token_error(error: str, description: str) -> JSONResponse:
+    return JSONResponse({"error": error, "error_description": description}, status_code=400,
+                        headers={"Cache-Control": "no-store"})
 
 
 async def token_exchange(request: Request) -> JSONResponse:
-    """Exchange an auth code + PKCE verifier for a bearer token."""
-    _purge_expired_codes()
+    """Exchange an auth code + PKCE verifier for an access token, which the app creates now."""
+    now = time.time()
+    for expired in [c for c, e in auth_codes.items() if e["expires_at"] < now]:
+        del auth_codes[expired]
 
-    content_type = request.headers.get("content-type", "")
-    if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
-        form = await request.form()
-        params = {k: str(v) for k, v in form.items()}
+    if "form" in request.headers.get("content-type", ""):
+        params = {k: str(v) for k, v in (await request.form()).items()}
     else:
-        # Fallback: parse raw body as url-encoded
-        body = (await request.body()).decode()
-        params = {k: v[0] for k, v in parse_qs(body).items()}
+        params = {k: v[0] for k, v in parse_qs((await request.body()).decode(errors="replace")).items()}
 
-    grant_type    = params.get("grant_type", "")
-    code          = params.get("code", "")
-    code_verifier = params.get("code_verifier", "")
-
-    if grant_type != "authorization_code":
-        return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
-
-    entry = auth_codes.pop(code, None)
+    if params.get("grant_type") != "authorization_code":
+        return _token_error("unsupported_grant_type", "Only authorization_code is supported")
+    entry = auth_codes.pop(params.get("code", ""), None)   # one use, even if a check below fails
     if not entry:
-        return JSONResponse({"error": "invalid_grant", "error_description": "Unknown or expired code"}, status_code=400)
+        return _token_error("invalid_grant", "Unknown or expired code")
+    approval: Approval = entry["approval"]
+    if not _verify_pkce(params.get("code_verifier", ""), approval.code_challenge):
+        return _token_error("invalid_grant", "PKCE verification failed")
+    if params.get("redirect_uri", approval.redirect_uri) != approval.redirect_uri:
+        return _token_error("invalid_grant", "redirect_uri doesn't match")
+    if params.get("client_id", approval.client_id) != approval.client_id:
+        return _token_error("invalid_grant", "client_id doesn't match")
 
-    if entry["expires_at"] < time.time():
-        return JSONResponse({"error": "invalid_grant", "error_description": "Code expired"}, status_code=400)
-
-    if not _verify_pkce(code_verifier, entry["code_challenge"]):
-        return JSONResponse({"error": "invalid_grant", "error_description": "PKCE verification failed"}, status_code=400)
-
-    token = entry["token"]
-    log.info(f"Bearer token issued for tunnel: {key_id(token)}")
-    return JSONResponse({
-        "access_token": token,
-        "token_type": "bearer",
-        "scope": "mcp",
-    })
+    tunnel = tunnels.get(approval.connection)
+    try:
+        if not tunnel:
+            raise ConnectionError
+        answer = await _ask(tunnel, {"type": "issue_token", "id": str(uuid.uuid4()), "approval": _sha(approval.id)}, 15)
+    except (ConnectionError, asyncio.TimeoutError):
+        return _token_error("invalid_grant", "The AI Recall app went offline. Please try again.")
+    if not answer.get("token"):
+        return _token_error("invalid_grant", "The approval is no longer valid. Please try again.")
+    log.info(f"Access token issued by the app: connection {key_id(approval.connection)}")
+    return JSONResponse(
+        {"access_token": answer["token"], "token_type": "Bearer", "scope": "mcp"},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # ---------------------------------------------------------------------------
-# Per-token OAuth endpoints (for clients that do path-based discovery)
+# Per-connection OAuth metadata (for clients that do path-based discovery)
 # ---------------------------------------------------------------------------
 
-async def oauth_server_metadata_token(request: Request) -> JSONResponse:
-    """Per-token OAuth authorization server metadata.
+async def oauth_server_metadata_connection(request: Request) -> JSONResponse:
+    """Per-connection OAuth authorization server metadata.
 
-    Points authorization_endpoint at /{token}/authorize so clients that do
-    path-based discovery (RFC 8414 §3) learn the token without needing a
+    Points authorization_endpoint at /{connection}/authorize so clients that do
+    path-based discovery (RFC 8414 §3) learn the connection without needing a
     resource parameter in the /authorize request.
 
     Handles multiple discovery URL patterns that different clients try:
-      /.well-known/oauth-authorization-server/{token}
-      /.well-known/oauth-authorization-server/{token}/mcp   (Codex appends full path)
-      /{token}/mcp/.well-known/oauth-authorization-server   (Codex also tries this)
-      /{token}/.well-known/oauth-authorization-server
+      /.well-known/oauth-authorization-server/{connection}
+      /.well-known/oauth-authorization-server/{connection}/mcp   (Codex appends full path)
+      /{connection}/mcp/.well-known/oauth-authorization-server   (Codex also tries this)
+      /{connection}/.well-known/oauth-authorization-server
     """
     base = _relay_base(request)
     # Compute the issuer as the URL with the .well-known segment removed.
@@ -811,30 +984,32 @@ async def oauth_server_metadata_token(request: Request) -> JSONResponse:
     # that was used to construct the discovery URL — clients validate this.
     #
     # Patterns handled:
-    #   /.well-known/oauth-authorization-server/{token}/mcp  → issuer = {base}/{token}/mcp
-    #   /{token}/mcp/.well-known/oauth-authorization-server  → issuer = {base}/{token}/mcp
-    #   /{token}/.well-known/oauth-authorization-server      → issuer = {base}/{token}
+    #   /.well-known/oauth-authorization-server/{connection}/mcp  → issuer = {base}/{connection}/mcp
+    #   /{connection}/mcp/.well-known/oauth-authorization-server  → issuer = {base}/{connection}/mcp
+    #   /{connection}/.well-known/oauth-authorization-server      → issuer = {base}/{connection}
     path = request.url.path
     wk = "/.well-known/oauth-authorization-server"
     if path.startswith(wk):
-        issuer_path = path[len(wk):]          # e.g. "/{token}/mcp"
+        issuer_path = path[len(wk):]          # e.g. "/{connection}/mcp"
     elif wk in path:
-        issuer_path = path[:path.index(wk)]   # e.g. "/{token}/mcp"
+        issuer_path = path[:path.index(wk)]   # e.g. "/{connection}/mcp"
     else:
         issuer_path = ""
     issuer_path = issuer_path.rstrip("/")
     issuer = f"{base}{issuer_path}" if issuer_path else base
 
-    # Extract the tunnel token (first path component of issuer_path)
-    token = next((p for p in issuer_path.split("/") if p), "")
+    # Extract the connection ID (first path component of issuer_path)
+    connection = next((p for p in issuer_path.split("/") if p), "")
+    if _OLD_FORMAT.match(connection):
+        return _old_format()
     return JSONResponse({
         "issuer": issuer,
-        # Use the token-specific authorize endpoint so Codex (which caches by
+        # Use the connection's own authorize endpoint so Codex (which caches by
         # authorization_endpoint) treats this as a new server and re-registers
-        # via /register/client/{token}, giving it a token-encoded client_id.
-        "authorization_endpoint": f"{base}/{token}/authorize",
+        # via /register/client/{connection}, giving it a client_id for this connection.
+        "authorization_endpoint": f"{base}/{connection}/authorize",
         "token_endpoint": f"{base}/token",
-        "registration_endpoint": f"{base}/register/client/{token}",
+        "registration_endpoint": f"{base}/register/client/{connection}",
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
         "code_challenge_methods_supported": ["S256"],
@@ -842,194 +1017,105 @@ async def oauth_server_metadata_token(request: Request) -> JSONResponse:
     })
 
 
-async def authorize_token_get(request: Request) -> HTMLResponse:
-    """Show OAuth approval page — token is already known from the URL path."""
-    token = request.path_params["token"]
-    params = dict(request.query_params)
-    redirect_uri   = params.get("redirect_uri", "")
-    code_challenge = params.get("code_challenge", "")
-    state          = params.get("state", "")
-
-    if token not in tunnels:
-        return HTMLResponse(
-            _ERROR_PAGE.format(
-                title="Unknown Instance",
-                message="This AI Recall token is not registered with the relay. "
-                        "Start the AI Recall app and try again.",
-            ),
-            status_code=404,
-        )
-
-    tunnel = tunnels[token]
-    if not tunnel.ws:
-        return HTMLResponse(
-            _ERROR_PAGE.format(
-                title="AI Recall is Offline",
-                message="Your AI Recall app is not currently connected to the relay. "
-                        "Make sure the app is running, then try again.",
-            ),
-            status_code=503,
-        )
-
-    token_display = token[:8] + "…"
-    return HTMLResponse(
-        _APPROVE_PAGE.format(
-            token=token,
-            token_display=token_display,
-            redirect_uri=redirect_uri,
-            code_challenge=code_challenge,
-            state=state,
-            form_action=f"/{token}/authorize",
-        )
-    )
-
-
-async def authorize_token_post(request: Request) -> RedirectResponse:
-    """Process approval for per-token authorize endpoint."""
-    _purge_expired_codes()
-    token = request.path_params["token"]
-    form = await request.form()
-    redirect_uri   = str(form.get("redirect_uri", ""))
-    code_challenge = str(form.get("code_challenge", ""))
-    state          = str(form.get("state", ""))
-
-    if not token or token not in tunnels:
-        return HTMLResponse(
-            _ERROR_PAGE.format(
-                title="Can’t reach AI Recall",
-                message="AI Recall can’t be reached right now. Make sure the AI Recall app is open on your computer and shows the relay as connected, then try again.",
-            ),
-            status_code=400,
-        )
-
-    code = secrets.token_urlsafe(16)
-    auth_codes[code] = {
-        "token": token,
-        "code_challenge": code_challenge,
-        "redirect_uri": redirect_uri,
-        "expires_at": time.time() + AUTH_CODE_TTL,
-    }
-    log.info(f"Auth code issued for tunnel (token path): {key_id(token)}")
-
-    sep = "&" if "?" in redirect_uri else "?"
-    location = f"{redirect_uri}{sep}code={code}&state={state}"
-    return RedirectResponse(location, status_code=302)
-
-
 # ---------------------------------------------------------------------------
-# Regular HTTP proxy
+# MCP proxy
 # ---------------------------------------------------------------------------
+# The app checks every access token itself. The relay only passes it down, apart from the
+# other headers, and turns the app's "no" into a 401 that starts a new login.
 
-async def proxy_request(request: Request) -> Response | JSONResponse:
-    token = request.path_params["token"]
-
-    if not _check_bearer(request, token):
-        return _unauthorized(request, token)
-
-    if not _check_rate_limit(token):
-        return JSONResponse({"error": "Rate limit exceeded."}, status_code=429)
-
-    body_raw = await request.body()
-    if len(body_raw) > MAX_BODY_BYTES:
-        return JSONResponse({"error": "Payload too large."}, status_code=413)
-
-    _record_request(token, body_bytes=len(body_raw))
-
-    tunnel = tunnels.get(token)
+def _enter(request: Request) -> tuple[Tunnel, str] | Response:
+    """The tunnel and access token for an AI client's request, or the error to answer with."""
+    connection = request.path_params["connection"]
+    if _OLD_FORMAT.match(connection):
+        return _old_format()
+    access_token = _bearer(request.headers)
+    if not access_token:
+        return _unauthorized(request, connection)
+    tunnel = tunnels.get(connection)
     if not tunnel:
-        return JSONResponse({"error": "Unknown AI Recall instance. Check your relay URL."}, status_code=404)
-    if not tunnel.ws:
-        return JSONResponse(
-            {"error": "This AI Recall app is currently offline. The user's computer may be asleep or the app is closed."},
-            status_code=503,
-        )
+        # Not a 401: the client's token may be fine, and it shouldn't throw it away.
+        return JSONResponse({"error": _OFFLINE}, status_code=503)
+    if not _allow_request(tunnel, access_token):
+        return JSONResponse({"error": "Rate limit exceeded."}, status_code=429)
+    return tunnel, access_token
 
-    sub_path = request.url.path
-    prefix = f"/{token}"
-    if sub_path.startswith(prefix):
-        sub_path = sub_path[len(prefix):] or "/"
 
-    body = body_raw.decode("utf-8", errors="replace")
-    req_id = str(uuid.uuid4())
-
-    envelope = {
-        "id": req_id,
-        "type": "request",
+def _envelope(request: Request, tunnel: Tunnel, access_token: str, kind: str, body: str = "") -> dict:
+    return {
+        "id": str(uuid.uuid4()),
+        "type": kind,
         "method": request.method,
-        "path": sub_path,
+        "path": request.url.path.removeprefix(f"/{tunnel.id}") or "/",
         "query": str(request.url.query),
-        "headers": dict(request.headers),
+        "headers": {k: v for k, v in request.headers.items() if k.lower() != "authorization"},
+        "token": access_token,
         "body": body,
     }
 
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future = loop.create_future()
-    tunnel.pending[req_id] = future
 
+def _judge(tunnel: Tunnel, access_token: str, status: int) -> bool:
+    """Remember whether the app accepted this token. False: it didn't."""
+    if status == 401:
+        tunnel.proven.discard(_sha(access_token))
+        return False
+    tunnel.proven.add(_sha(access_token))
+    return True
+
+
+async def proxy_request(request: Request) -> Response:
+    entered = _enter(request)
+    if isinstance(entered, Response):
+        return entered
+    tunnel, access_token = entered
+
+    body = await request.body()
+    if len(body) > MAX_BODY_BYTES:
+        return JSONResponse({"error": "Payload too large."}, status_code=413)
+    envelope = _envelope(request, tunnel, access_token, "request", body.decode("utf-8", errors="replace"))
     try:
-        await tunnel.ws.send_text(json.dumps(envelope))
-        response_msg = await asyncio.wait_for(future, timeout=30.0)
+        answer = await _ask(tunnel, envelope, 30)
     except asyncio.TimeoutError:
         return JSONResponse({"error": "The AI Recall app did not respond in time."}, status_code=504)
     except ConnectionError:
         return JSONResponse({"error": "The AI Recall app went offline during the request."}, status_code=503)
-    finally:
-        tunnel.pending.pop(req_id, None)
 
-    backend_headers = response_msg.get("headers", {})
-    content_type = backend_headers.get("content-type", "text/plain")
+    status = answer.get("status", 200)
+    if not _judge(tunnel, access_token, status):
+        return _unauthorized(request, tunnel.id)
+    _record_request(tunnel.key, body_bytes=len(body))
+    headers = answer.get("headers", {})
     return Response(
-        content=response_msg.get("body", ""),
-        status_code=response_msg.get("status", 200),
-        media_type=content_type,
-        headers={k: v for k, v in backend_headers.items() if k.lower() != "content-type"},
+        content=answer.get("body", ""),
+        status_code=status,
+        media_type=headers.get("content-type", "text/plain"),
+        headers={k: v for k, v in headers.items() if k.lower() != "content-type"},
     )
 
 
-# ---------------------------------------------------------------------------
-# SSE proxy (MCP GET /mcp)
-# ---------------------------------------------------------------------------
+async def proxy_sse(request: Request) -> Response:
+    """MCP GET /mcp: a stream of events from the app."""
+    entered = _enter(request)
+    if isinstance(entered, Response):
+        return entered
+    tunnel, access_token = entered
 
-async def proxy_sse(request: Request):
-    token = request.path_params["token"]
-
-    if not _check_bearer(request, token):
-        return _unauthorized(request, token)
-
-    if not _check_rate_limit(token):
-        return JSONResponse({"error": "Rate limit exceeded."}, status_code=429)
-
-    _record_request(token)
-
-    tunnel = tunnels.get(token)
-    if not tunnel:
-        return JSONResponse({"error": "Unknown AI Recall instance."}, status_code=404)
-    if not tunnel.ws:
-        return JSONResponse({"error": "The AI Recall app is offline."}, status_code=503)
-
-    sub_path = request.url.path
-    prefix = f"/{token}"
-    if sub_path.startswith(prefix):
-        sub_path = sub_path[len(prefix):] or "/"
-
-    req_id = str(uuid.uuid4())
-    envelope = {
-        "id": req_id,
-        "type": "sse_request",
-        "method": "GET",
-        "path": sub_path,
-        "query": str(request.url.query),
-        "headers": dict(request.headers),
-    }
-
+    envelope = _envelope(request, tunnel, access_token, "sse_request")
     queue: asyncio.Queue = asyncio.Queue()
-    tunnel.pending[req_id] = queue
-
+    tunnel.pending[envelope["id"]] = queue
     try:
         await tunnel.ws.send_text(json.dumps(envelope))
+        first = await asyncio.wait_for(queue.get(), timeout=30)   # the app's yes or no
     except Exception:
-        tunnel.pending.pop(req_id, None)
-        return JSONResponse({"error": "Failed to reach the AI Recall app."}, status_code=503)
+        tunnel.pending.pop(envelope["id"], None)
+        return JSONResponse({"error": _OFFLINE}, status_code=503)
+    if first.get("type") != "sse_start":
+        tunnel.pending.pop(envelope["id"], None)
+        if first.get("status") == 401:
+            _judge(tunnel, access_token, 401)
+            return _unauthorized(request, tunnel.id)
+        return JSONResponse({"error": "The AI Recall app couldn't open the stream."}, status_code=first.get("status") or 503)
+    _judge(tunnel, access_token, 200)
+    _record_request(tunnel.key)
 
     async def event_stream():
         try:
@@ -1039,15 +1125,16 @@ async def proxy_sse(request: Request):
                     break
                 if msg.get("type") == "sse_event":
                     line = msg["data"]
-                    # Rewrite the MCP messages path to include the token prefix
-                    # so AI clients POST back to the relay rather than the bare path.
+                    # Put the connection back in the MCP messages path, so AI clients POST to
+                    # the relay rather than the bare path.
                     if line.startswith("data: /"):
-                        line = f"data: /{token}" + line[len("data: "):]
+                        line = f"data: /{tunnel.id}" + line[len("data: "):]
                     yield line
         except asyncio.TimeoutError:
             pass
         finally:
-            tunnel.pending.pop(req_id, None)
+            tunnel.pending.pop(envelope["id"], None)
+            await _tell(tunnels.get(tunnel.id), {"type": "sse_cancel", "id": envelope["id"]})
 
     return StreamingResponse(
         event_stream(),
@@ -1065,12 +1152,7 @@ async def proxy_sse(request: Request):
 # ---------------------------------------------------------------------------
 
 async def health(request: Request) -> JSONResponse:
-    active = sum(1 for t in tunnels.values() if t.ws is not None)
-    return JSONResponse({
-        "status": "ok",
-        "tunnels_registered": len(tunnels),
-        "tunnels_active": active,
-    })
+    return JSONResponse({"status": "ok", "tunnels_active": len(tunnels)})
 
 
 # ---------------------------------------------------------------------------
@@ -1085,29 +1167,29 @@ routes = [
     Route("/admin/tokens", admin_add_tokens, methods=["POST"]),
     Route("/admin/tokens", admin_remove_tokens, methods=["DELETE"]),
     Route("/admin/stats", admin_stats, methods=["GET"]),
-    # OAuth 2.1 discovery + flow (must come before /{token}/... catch-alls)
+    # OAuth 2.1 discovery + flow (must come before the /{connection}/... routes)
     Route("/.well-known/oauth-authorization-server", oauth_server_metadata, methods=["GET"]),
-    # RFC 8414 path-based discovery: Codex appends the full MCP path (e.g. /{token}/mcp)
-    Route("/.well-known/oauth-authorization-server/{path:path}", oauth_server_metadata_token, methods=["GET"]),
+    # RFC 8414 path-based discovery: Codex appends the full MCP path (e.g. /{connection}/mcp)
+    Route("/.well-known/oauth-authorization-server/{path:path}", oauth_server_metadata_connection, methods=["GET"]),
     Route("/.well-known/oauth-protected-resource", oauth_protected_resource, methods=["GET"]),
-    Route("/authorize", authorize_get, methods=["GET"]),
-    Route("/authorize", authorize_post, methods=["POST"]),
+    # RFC 9728 puts the resource's path after the well-known part
+    Route("/.well-known/oauth-protected-resource/{connection}/mcp", oauth_protected_resource_connection, methods=["GET"]),
+    Route("/authorize", authorize, methods=["GET"]),
+    Route("/authorize/status", authorize_status, methods=["GET"]),
     Route("/token", token_exchange, methods=["POST"]),
     Route("/register/client", client_registration, methods=["POST"]),
-    Route("/register/client/{token}", client_registration_token, methods=["POST"]),
+    Route("/register/client/{connection}", client_registration, methods=["POST"]),
     # Tunnel WebSocket
-    WebSocketRoute("/tunnel/{token}", tunnel_endpoint),
-    # Per-token OAuth metadata (must be before catch-all)
-    Route("/{token}/.well-known/oauth-authorization-server", oauth_server_metadata_token, methods=["GET"]),
-    Route("/{token}/mcp/.well-known/oauth-authorization-server", oauth_server_metadata_token, methods=["GET"]),
-    Route("/{token}/.well-known/oauth-protected-resource", oauth_protected_resource_token, methods=["GET"]),
-    # Per-token authorize endpoints (for clients that do path-based discovery)
-    Route("/{token}/authorize", authorize_token_get, methods=["GET"]),
-    Route("/{token}/authorize", authorize_token_post, methods=["POST"]),
-    # MCP proxy routes
-    Route("/{token}/mcp", proxy_sse, methods=["GET"]),
-    Route("/{token}/mcp", proxy_request, methods=["POST", "DELETE"]),
-    Route("/{token}/{path:path}", proxy_request, methods=["GET", "POST", "PUT", "DELETE"]),
+    WebSocketRoute("/tunnel", tunnel_endpoint),
+    # Per-connection OAuth (must be before the catch-all)
+    Route("/{connection}/.well-known/oauth-authorization-server", oauth_server_metadata_connection, methods=["GET"]),
+    Route("/{connection}/mcp/.well-known/oauth-authorization-server", oauth_server_metadata_connection, methods=["GET"]),
+    Route("/{connection}/.well-known/oauth-protected-resource", oauth_protected_resource_connection, methods=["GET"]),
+    Route("/{connection}/authorize", authorize, methods=["GET"]),
+    # MCP
+    Route("/{connection}/mcp", proxy_sse, methods=["GET"]),
+    Route("/{connection}/mcp", proxy_request, methods=["POST", "DELETE"]),
+    Route("/{connection}/mcp/{path:path}", proxy_request, methods=["GET", "POST", "DELETE"]),
 ]
 
 app = Starlette(routes=routes)
