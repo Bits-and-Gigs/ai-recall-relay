@@ -9,7 +9,7 @@
 | Claude Code | CLI-based; uses MCP over OAuth 2.1 |
 | Claude Desktop | Desktop app; full OAuth PKCE flow |
 | Claude.ai | Web-based; MCP remote connection |
-| OpenAI Codex | Requires per-token OAuth discovery (RFC 8414 path-based) |
+| OpenAI Codex | Requires per-connection OAuth discovery (RFC 8414 path-based) |
 
 ## Needs Testing
 
