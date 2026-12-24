@@ -10,6 +10,7 @@
 | Claude Desktop | Desktop app; full OAuth PKCE flow |
 | Claude.ai | Web-based; MCP remote connection |
 | ChatGPT | chatgpt.com and the Windows desktop app (ChatGPT mode), Free plan; added on the web under Plugins → Add custom MCP server |
+| Google Gemini | gemini.google.com, Pro plan; Customize → Connectors → Custom; registers as "Google"; US adults with personal accounts only |
 | OpenAI Codex | Command line and the ChatGPT desktop app's Codex mode; requires per-connection OAuth discovery (RFC 8414 path-based) |
 | Grok Build (formerly Cursor) | Windows desktop app, Free plan; `~/.cursor/mcp.json` |
 | GitHub Copilot in VS Code | Windows, Copilot Free; `~/.copilot/mcp-config.json` |
