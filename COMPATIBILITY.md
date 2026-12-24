@@ -10,15 +10,16 @@
 | Claude Desktop | Desktop app; full OAuth PKCE flow |
 | Claude.ai | Web-based; MCP remote connection |
 | ChatGPT | chatgpt.com and the Windows desktop app (ChatGPT mode), Free plan; added on the web under Plugins → Add custom MCP server |
-| OpenAI Codex | Requires per-connection OAuth discovery (RFC 8414 path-based) |
+| OpenAI Codex | Command line and the ChatGPT desktop app's Codex mode; requires per-connection OAuth discovery (RFC 8414 path-based) |
+| Grok Build (formerly Cursor) | Windows desktop app, Free plan; `~/.cursor/mcp.json` |
+| GitHub Copilot in VS Code | Windows, Copilot Free; `~/.copilot/mcp-config.json` |
 
 ## Needs Testing
 
 | Client | Notes |
 |--------|-------|
-| Cursor | Popular AI code editor with MCP support |
 | Windsurf (Codeium) | AI code editor; MCP support added recently |
-| GitHub Copilot | VS Code / JetBrains extension; MCP support varies by version |
+| GitHub Copilot in JetBrains IDEs | MCP support varies by version |
 | Continue.dev | Open-source AI coding assistant; MCP compatible |
 | Cline | VS Code extension; MCP-native |
 | Zed | AI-native editor with MCP support |
