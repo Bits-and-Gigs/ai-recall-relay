@@ -9,7 +9,7 @@
 | Claude Code | CLI-based; uses MCP over OAuth 2.1 |
 | Claude Desktop | Desktop app; full OAuth PKCE flow |
 | Claude.ai | Web-based; MCP remote connection |
-| ChatGPT | chatgpt.com, Free plan; Plugins → Add custom MCP server |
+| ChatGPT | chatgpt.com and the Windows desktop app (ChatGPT mode), Free plan; added on the web under Plugins → Add custom MCP server |
 | OpenAI Codex | Requires per-connection OAuth discovery (RFC 8414 path-based) |
 
 ## Needs Testing
