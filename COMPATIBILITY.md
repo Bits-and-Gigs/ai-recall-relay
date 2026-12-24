@@ -2,7 +2,7 @@
 
 ## Confirmed Working
 
-> Tested on the current build on 2026-12-24 (sign-in, save and search), except Claude Desktop, which was last tested before the move to MCP SDK v2.x.
+> Tested on the current build on 2026-12-24 (sign-in, save and search).
 
 | Client | Notes |
 |--------|-------|
