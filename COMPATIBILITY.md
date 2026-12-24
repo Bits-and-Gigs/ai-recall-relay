@@ -2,13 +2,14 @@
 
 ## Confirmed Working
 
-> Tested before the move to MCP SDK v2.x (December 2026). Re-test each of these on the current build before relying on this list.
+> Tested on the current build on 2026-12-24 (sign-in, save and search), except Claude Desktop, which was last tested before the move to MCP SDK v2.x.
 
 | Client | Notes |
 |--------|-------|
 | Claude Code | CLI-based; uses MCP over OAuth 2.1 |
 | Claude Desktop | Desktop app; full OAuth PKCE flow |
 | Claude.ai | Web-based; MCP remote connection |
+| ChatGPT | chatgpt.com, Free plan; Plugins → Add custom MCP server |
 | OpenAI Codex | Requires per-connection OAuth discovery (RFC 8414 path-based) |
 
 ## Needs Testing
