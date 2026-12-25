@@ -12,7 +12,7 @@ All AI Recall data (memories, the database, the embedding model) is stored local
 
 In both modes, the relay holds only an in-memory map of active connections that is cleared on every restart.
 
-**Logs:** the relay's logs never contain license keys, MCP URLs, access tokens or client IP addresses. Where a log line needs to name a connection, it uses a short one-way ID (`k-` plus 10 hex characters, a keyed hash of the license key or connection ID) that can't be turned back into the key. Request URLs are logged without their query strings.
+**Logs:** the relay's logs never contain license keys, MCP URLs, access tokens or client IP addresses. Where a log line needs to name a connection, it uses a short one-way ID (`k-` plus 10 hex characters, a keyed hash of the license key or connection ID) that can't be turned back into the key. Individual requests aren't logged.
 
 Your email address is stored by our payment processor (not this server) in association with your license key. It may be used to contact you if abuse is detected.
 
@@ -31,7 +31,7 @@ Your email address is stored by our payment processor (not this server) in assoc
 | `GET` | `[/{connection}]/authorize` | Browser page with a number, while the app asks its user to allow the login |
 | `GET` | `/authorize/status` | That page asks for the answer here |
 | `POST` | `/token` | Exchange auth code + PKCE verifier for an access token made by the app |
-| `*` | `/{connection}/mcp[/...]` | Proxy AI client requests to the user's local app |
+| `*` | `/{connection}/mcp` | Proxy AI client requests to the user's local app |
 
 ## Deploy on Fly.io
 

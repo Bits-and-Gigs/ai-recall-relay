@@ -53,6 +53,7 @@ from typing import Union
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -142,6 +143,8 @@ class Tunnel:
     pending: dict[str, Pending] = field(default_factory=dict)
     # Hashes of access tokens the app has accepted since it connected (see _allow_request).
     proven: set[str] = field(default_factory=set)
+    # Rate limits for requests with other tokens, per sender (see _allow_request).
+    unproven: dict[str, list[float]] = field(default_factory=dict)
 
 
 tunnels: dict[str, Tunnel] = {}      # connection ID → tunnel
@@ -204,6 +207,19 @@ def _load_whitelist() -> None:
         log.info(f"Private mode: {_TOKENS_FILE} not found, starting with empty whitelist")
 
 
+def _save_whitelist() -> None:
+    """Replaces the file in one step, so an interrupted write leaves the old list, never part of one."""
+    if not _TOKENS_FILE:
+        return
+    os.makedirs(os.path.dirname(_TOKENS_FILE) or ".", exist_ok=True)
+    tmp = _TOKENS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("".join(f"{t}\n" for t in sorted(_valid_tokens)))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, _TOKENS_FILE)
+
+
 _load_whitelist()
 
 # ---------------------------------------------------------------------------
@@ -212,7 +228,8 @@ _load_whitelist()
 
 RATE_LIMIT_RPM = int(os.getenv("RATE_LIMIT_RPM", "30"))
 LOGIN_RPM = int(os.getenv("LOGIN_RPM", "6"))   # login pages per license (each asks its owner)
-MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", str(1024 * 1024)))  # 1MB default
+MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", str(1024 * 1024)))  # 1MB default, for MCP and admin
+SMALL_BODY_BYTES = 32 * 1024                   # everything else: logins, registrations, license checks
 STATS_TOP_N = int(os.getenv("STATS_TOP_N", "100"))
 
 # token → {"requests": int, "last_seen": float, "issued_at": float, "total_bytes": int}
@@ -232,11 +249,11 @@ def _record_request(token: str, body_bytes: int = 0) -> None:
     stats["total_bytes"] += body_bytes
 
 
-def _check_rate_limit(bucket_id: str, rpm: int | None = None) -> bool:
+def _check_rate_limit(bucket_id: str, rpm: int | None = None, buckets: dict[str, list[float]] | None = None) -> bool:
     """Return True if the request is allowed, False if rate limit exceeded."""
     rpm = rpm or RATE_LIMIT_RPM
     now = time.time()
-    bucket = _rate_buckets.setdefault(bucket_id, [float(rpm), now])
+    bucket = (_rate_buckets if buckets is None else buckets).setdefault(bucket_id, [float(rpm), now])
     bucket[0] = min(rpm, bucket[0] + (now - bucket[1]) * (rpm / 60.0))
     bucket[1] = now
     if bucket[0] < 1.0:
@@ -245,12 +262,16 @@ def _check_rate_limit(bucket_id: str, rpm: int | None = None) -> bool:
     return True
 
 
-def _allow_request(tunnel: Tunnel, access_token: str) -> bool:
-    """Rate limit. Tokens the app hasn't accepted yet share a small allowance of their own, so
-    someone who only has the URL can't use up the owner's by sending made-up tokens."""
+def _allow_request(tunnel: Tunnel, access_token: str, sender: str) -> bool:
+    """Rate limit. Tokens the app hasn't accepted since it connected have small allowances of their
+    own, one per sender, so someone who only has the URL can't use up the owner's by sending made-up
+    tokens, or keep the owner's own apps out just after a reconnect."""
     if _sha(access_token) in tunnel.proven:
         return _check_rate_limit(tunnel.key)
-    return _check_rate_limit(f"unproven:{tunnel.id}", 20)
+    if len(tunnel.unproven) > 500:
+        tunnel.unproven.clear()
+    return (_check_rate_limit(f"from:{sender}", 20, tunnel.unproven)
+            and _check_rate_limit("all", 120, tunnel.unproven))
 
 
 # ---------------------------------------------------------------------------
@@ -265,10 +286,15 @@ def _relay_base(request: Request) -> str:
     )
 
 
+def _sender(request: Request) -> str:
+    """Who sent a request, for rate limits only: never logged or saved. Fly sets the header itself."""
+    return request.headers.get("fly-client-ip") or (request.client.host if request.client else "")
+
+
 def _verify_pkce(verifier: str, challenge: str) -> bool:
     digest = hashlib.sha256(verifier.encode()).digest()
     computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-    return computed == challenge
+    return hmac.compare_digest(computed, challenge)
 
 
 def _sha(value: str) -> str:
@@ -392,16 +418,21 @@ async def register(request: Request) -> JSONResponse:
     return JSONResponse({"connection_id": identity[1], "mcp_url": f"{_relay_base(request)}/{identity[1]}/mcp"})
 
 
+async def _license_request(request: Request) -> tuple[str, str]:
+    try:
+        body = await request.json()
+        return str(body.get("license_key") or "").strip(), str(body.get("instance_id") or "").strip()
+    except (ValueError, AttributeError, RecursionError):
+        return "", ""
+
+
 async def license_activate(request: Request) -> JSONResponse:
     """
     Called by a Docker container on every startup. Registers the instance as
     the active deployment for this license key, displacing any previous one.
     The displaced instance will be rejected on its next heartbeat.
     """
-    body = await request.json()
-    license_key = (body.get("license_key") or "").strip()
-    instance_id = (body.get("instance_id") or "").strip()
-
+    license_key, instance_id = await _license_request(request)
     if not license_key or not instance_id:
         return JSONResponse({"error": "license_key and instance_id are required"}, status_code=400)
 
@@ -425,10 +456,7 @@ async def license_heartbeat(request: Request) -> JSONResponse:
     active instance. Returns 403 with reason='kicked' if another deployment
     has since registered the same key.
     """
-    body = await request.json()
-    license_key = (body.get("license_key") or "").strip()
-    instance_id = (body.get("instance_id") or "").strip()
-
+    license_key, instance_id = await _license_request(request)
     if not license_key or not instance_id:
         return JSONResponse({"error": "license_key and instance_id are required"}, status_code=400)
 
@@ -451,11 +479,14 @@ async def license_heartbeat(request: Request) -> JSONResponse:
     return JSONResponse({"valid": True})
 
 
+def _is_admin(request: Request) -> bool:
+    return bool(_ADMIN_SECRET) and hmac.compare_digest(_bearer(request.headers).encode(), _ADMIN_SECRET.encode())
+
+
 async def admin_add_tokens(request: Request) -> JSONResponse:
     if _valid_tokens is None:
         return JSONResponse({"error": "Not in private mode"}, status_code=404)
-    auth = request.headers.get("authorization", "")
-    if not _ADMIN_SECRET or auth != f"Bearer {_ADMIN_SECRET}":
+    if not _is_admin(request):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
     body = await request.json()
     new_tokens = body.get("tokens", [])
@@ -465,15 +496,12 @@ async def admin_add_tokens(request: Request) -> JSONResponse:
     now = time.time()
     for t in new_tokens:
         t = str(t).strip()
-        if t and t not in _valid_tokens:
+        if t and not any(c.isspace() for c in t) and t not in _valid_tokens:
             _valid_tokens.add(t)
             _token_stats.setdefault(t, {"requests": 0, "last_seen": 0.0, "issued_at": now, "total_bytes": 0})
             added.append(t)
-    if added and _TOKENS_FILE:
-        os.makedirs(os.path.dirname(_TOKENS_FILE) or ".", exist_ok=True)
-        with open(_TOKENS_FILE, "a") as f:
-            for t in added:
-                f.write(t + "\n")
+    if added:
+        _save_whitelist()
     log.info(f"Admin: added {len(added)} tokens ({len(_valid_tokens)} total)")
     return JSONResponse({"added": len(added), "total": len(_valid_tokens)})
 
@@ -481,8 +509,7 @@ async def admin_add_tokens(request: Request) -> JSONResponse:
 async def admin_remove_tokens(request: Request) -> JSONResponse:
     if _valid_tokens is None:
         return JSONResponse({"error": "Not in private mode"}, status_code=404)
-    auth = request.headers.get("authorization", "")
-    if not _ADMIN_SECRET or auth != f"Bearer {_ADMIN_SECRET}":
+    if not _is_admin(request):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
     body = await request.json()
     remove = body.get("tokens", [])
@@ -495,16 +522,8 @@ async def admin_remove_tokens(request: Request) -> JSONResponse:
             await _drop(tunnel, CLOSE_BAD_KEY, "License key removed")
         _token_stats.pop(t, None)
         _rate_buckets.pop(t, None)
-    if removed and _TOKENS_FILE:
-        try:
-            with open(_TOKENS_FILE) as f:
-                lines = f.readlines()
-            with open(_TOKENS_FILE, "w") as f:
-                for line in lines:
-                    if line.strip() not in removed:
-                        f.write(line)
-        except FileNotFoundError:
-            pass
+    if removed:
+        _save_whitelist()
     log.info(f"Admin: removed {len(removed)} tokens ({len(_valid_tokens)} total)")
     return JSONResponse({"removed": len(removed), "total": len(_valid_tokens)})
 
@@ -512,8 +531,7 @@ async def admin_remove_tokens(request: Request) -> JSONResponse:
 async def admin_stats(request: Request) -> JSONResponse:
     if _valid_tokens is None:
         return JSONResponse({"error": "Not in private mode"}, status_code=404)
-    auth = request.headers.get("authorization", "")
-    if not _ADMIN_SECRET or auth != f"Bearer {_ADMIN_SECRET}":
+    if not _is_admin(request):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
     now = time.time()
     rows = []
@@ -550,7 +568,6 @@ def _forget(tunnel: Tunnel) -> None:
         del tunnels[tunnel.id]
     if _live_by_key.get(tunnel.key) is tunnel:
         del _live_by_key[tunnel.key]
-    _rate_buckets.pop(f"unproven:{tunnel.id}", None)
     for slot in list(tunnel.pending.values()):
         if isinstance(slot, asyncio.Queue):
             slot.put_nowait({"type": "sse_end"})
@@ -676,20 +693,30 @@ def _read_client_id(client_id: str) -> dict | None:
         return None
 
 
+# Schemes that run code or open a website, so they aren't an app's own.
+_NOT_APPS = {"javascript", "data", "vbscript", "file", "blob", "about", "view-source", "ftp", "ws", "wss", "intent",
+             "microsoft-edge", "googlechrome", "googlechromes", "firefox", "x-safari-https", "x-safari-http"}
+
+
 def _valid_redirect(uri: object) -> bool:
-    """https anywhere, http only to this computer, or an app's own scheme (cursor://...)."""
-    if not isinstance(uri, str) or len(uri) > 512 or not uri.isprintable() or " " in uri:
+    """https anywhere, http only to this computer, or an app's own scheme (cursor://...).
+
+    AI Recall shows people the site name we read here, and the browser then goes where *it* reads.
+    So anything the two could read differently is refused: backslashes, a user name before an @, and
+    host names with unusual characters."""
+    if not isinstance(uri, str) or len(uri) > 512 or not uri.isascii() or not uri.isprintable() or " " in uri or "\\" in uri:
         return False
     try:
         u = urlparse(uri)
-        if u.fragment:
+        if u.fragment or not uri.lower().startswith(f"{u.scheme}://"):
             return False
-        if u.scheme == "https":
-            return bool(u.hostname)
-        if u.scheme == "http":
-            return u.hostname in _LOOPBACK
-        return bool(re.fullmatch(r"[a-z][a-z0-9+.-]{2,}", u.scheme)) and "://" in uri and u.scheme not in {
-            "javascript", "data", "vbscript", "file", "blob", "about", "view-source", "ftp"}
+        if u.scheme in ("http", "https"):
+            if "@" in u.netloc or (u.port or 1) < 1:
+                return False
+            if u.scheme == "http":
+                return u.hostname in _LOOPBACK
+            return bool(re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*", u.hostname or ""))
+        return bool(re.fullmatch(r"[a-z][a-z0-9+.-]{2,}", u.scheme)) and u.scheme not in _NOT_APPS
     except ValueError:
         return False
 
@@ -730,7 +757,7 @@ async def client_registration(request: Request) -> JSONResponse:
     try:
         body = await request.json()
         uris = body.get("redirect_uris")
-    except Exception:
+    except (ValueError, AttributeError, RecursionError):
         body, uris = {}, None
     if not isinstance(uris, list) or not 1 <= len(uris) <= 10 or not all(map(_valid_redirect, uris)):
         return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
@@ -898,7 +925,9 @@ async def authorize(request: Request) -> Response:
                      "old one in your AI app.", 404)
     redirect_uri = q.get("redirect_uri", "")
     # Don't send anyone to an address the app didn't register: that's how codes get stolen.
-    if not client or (client["c"] and client["c"] != connection) or not _redirect_matches(redirect_uri, client["r"]):
+    # (Checked again here because client IDs made before a rule changed stay valid.)
+    if (not client or (client["c"] and client["c"] != connection) or not _valid_redirect(redirect_uri)
+            or not _redirect_matches(redirect_uri, client["r"])):
         return _page("This login can't be used", "Remove AI Recall from your AI app, then add it again with the "
                      "URL from the AI Recall app.", 400)
     challenge = q.get("code_challenge", "")
@@ -1054,6 +1083,11 @@ async def oauth_server_metadata_connection(request: Request) -> JSONResponse:
 # The app checks every access token itself. The relay only passes it down, apart from the
 # other headers, and turns the app's "no" into a 401 that starts a new login.
 
+# All that the app's MCP server answers on. The path is passed on to a server that also has the app's
+# own controls, so it's compared whole: a check on how it starts would let "/mcp/../" through.
+_MCP_PATHS = {"/mcp", "/mcp/", "/mcp/messages", "/mcp/messages/"}
+
+
 def _enter(request: Request) -> tuple[Tunnel, str] | Response:
     """The tunnel and access token for an AI client's request, or the error to answer with."""
     connection = request.path_params["connection"]
@@ -1062,11 +1096,13 @@ def _enter(request: Request) -> tuple[Tunnel, str] | Response:
     access_token = _bearer(request.headers)
     if not access_token:
         return _unauthorized(request, connection)
+    if request.url.path.removeprefix(f"/{connection}") not in _MCP_PATHS:
+        return JSONResponse({"error": "Not found"}, status_code=404)
     tunnel = tunnels.get(connection)
     if not tunnel:
         # Not a 401: the client's token may be fine, and it shouldn't throw it away.
         return JSONResponse({"error": _OFFLINE}, status_code=503)
-    if not _allow_request(tunnel, access_token):
+    if not _allow_request(tunnel, access_token, _sender(request)):
         return JSONResponse({"error": "Rate limit exceeded."}, status_code=429)
     return tunnel, access_token
 
@@ -1097,14 +1133,12 @@ async def proxy_request(request: Request) -> Response:
     entered = _enter(request)
     if isinstance(entered, Response):
         size = request.headers.get("content-length", "")
-        if entered.status_code == 503 and size.isdecimal() and int(size) <= MAX_BODY_BYTES:
+        if entered.status_code == 503 and size.isdecimal() and int(size) <= SMALL_BODY_BYTES:
             return _tool_error(await request.body(), _OFFLINE_FOR_AI) or entered
         return entered
     tunnel, access_token = entered
 
-    body = await request.body()
-    if len(body) > MAX_BODY_BYTES:
-        return JSONResponse({"error": "Payload too large."}, status_code=413)
+    body = await request.body()   # BodyLimit stops it at MAX_BODY_BYTES
     envelope = _envelope(request, tunnel, access_token, "request", body.decode("utf-8", errors="replace"))
     try:
         answer = await _ask(tunnel, envelope, 30)
@@ -1228,7 +1262,38 @@ routes = [
     Route("/{connection}/mcp/{path:path}", proxy_request, methods=["GET", "POST", "DELETE"]),
 ]
 
+class BodyLimit:
+    """Refuses oversized requests before they fill the memory. Counts bytes as they arrive, because a
+    chunked request doesn't say how long it is, and leaves reading to the handlers, so that they can
+    turn a request away without reading it."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        parts = scope["path"].split("/")
+        limit = MAX_BODY_BYTES if parts[1:2] == ["admin"] or parts[2:3] == ["mcp"] else SMALL_BODY_BYTES
+        too_large = HTTPException(413, "Payload too large.", headers={"Connection": "close"})
+        length = next((v for k, v in scope["headers"] if k == b"content-length"), b"0")
+        if length.isdigit() and int(length) > limit:
+            return await JSONResponse({"error": too_large.detail}, 413, too_large.headers)(scope, receive, send)
+        size = 0
+
+        async def limited():
+            nonlocal size
+            message = await receive()
+            size += len(message.get("body", b""))
+            if size > limit:
+                raise too_large
+            return message
+
+        await self.app(scope, limited, send)
+
+
 app = Starlette(routes=routes)
+app.add_middleware(BodyLimit)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://admin.airecall.app"],
@@ -1242,4 +1307,4 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False)

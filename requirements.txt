@@ -1,4 +1,4 @@
-starlette==0.45.3
-uvicorn[standard]==0.34.0
-websockets==14.2
-python-multipart>=0.0.18
+starlette==1.11.2
+uvicorn[standard]==0.58.0
+websockets==17.4
+python-multipart==0.0.37
