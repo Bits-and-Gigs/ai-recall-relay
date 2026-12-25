@@ -329,6 +329,34 @@ def _old_format() -> JSONResponse:
 _OFFLINE = "This AI Recall app is currently offline. The user's computer may be asleep or the app is closed."
 
 
+# For the AI to read out when it calls a tool. AI apps hide the text of an HTTP error: ChatGPT
+# turns a 503 into "internal error", which doesn't tell anyone to open AI Recall.
+_OFFLINE_FOR_AI = (
+    "AI Recall isn't running on the user's computer, or the computer is asleep or offline, so nothing "
+    "was looked up or saved. Tell the user to open AI Recall on their computer and then ask again. "
+    "(If it is already open, its MCP URL may have changed: they can copy the current one from the app.)"
+)
+_NO_ANSWER_FOR_AI = (
+    "AI Recall on the user's computer didn't answer, so the result is unknown. Tell the user to check that "
+    "AI Recall is open on their computer. If something was being saved, search for it before saving it again."
+)
+
+
+def _tool_error(body: bytes, text: str) -> JSONResponse | None:
+    """The answer to an MCP tool call that couldn't reach the app: a tool error with a message the
+    AI can read. None if the body isn't a single tool call (then the HTTP error is right)."""
+    try:
+        call = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(call, dict) or call.get("method") != "tools/call" or not isinstance(call.get("id"), (str, int)):
+        return None
+    return JSONResponse({
+        "jsonrpc": "2.0", "id": call["id"],
+        "result": {"content": [{"type": "text", "text": text}], "isError": True},
+    })
+
+
 async def _ask(tunnel: Tunnel, message: dict, timeout: float) -> dict:
     """Send the app a message and wait for its answer (matched by id)."""
     future: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -1068,6 +1096,9 @@ def _judge(tunnel: Tunnel, access_token: str, status: int) -> bool:
 async def proxy_request(request: Request) -> Response:
     entered = _enter(request)
     if isinstance(entered, Response):
+        size = request.headers.get("content-length", "")
+        if entered.status_code == 503 and size.isdecimal() and int(size) <= MAX_BODY_BYTES:
+            return _tool_error(await request.body(), _OFFLINE_FOR_AI) or entered
         return entered
     tunnel, access_token = entered
 
@@ -1078,9 +1109,11 @@ async def proxy_request(request: Request) -> Response:
     try:
         answer = await _ask(tunnel, envelope, 30)
     except asyncio.TimeoutError:
-        return JSONResponse({"error": "The AI Recall app did not respond in time."}, status_code=504)
+        return _tool_error(body, _NO_ANSWER_FOR_AI) or JSONResponse(
+            {"error": "The AI Recall app did not respond in time."}, status_code=504)
     except ConnectionError:
-        return JSONResponse({"error": "The AI Recall app went offline during the request."}, status_code=503)
+        return _tool_error(body, _NO_ANSWER_FOR_AI) or JSONResponse(
+            {"error": "The AI Recall app went offline during the request."}, status_code=503)
 
     status = answer.get("status", 200)
     if not _judge(tunnel, access_token, status):
